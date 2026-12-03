@@ -1438,7 +1438,7 @@ function lnsRepair(base, startGrid, seedText, budget) {
       continue;
     }
     log(`  lns K=${K}: unknown=${sub.unknown} after propagate`);
-    const nodeBudget = { left: Math.min(budget.left, 800), used: 0 };
+    const nodeBudget = { left: Math.min(budget.left, 300), used: 0 };
     const found = dfs(sub, nodeBudget);
     budget.left -= nodeBudget.used;
     log(`  lns K=${K}: nodesUsed=${nodeBudget.used} found=${!!found} budgetLeft=${budget.left}`);
@@ -1580,10 +1580,10 @@ function main() {
   for (const p of puzzles) {
     const t0 = DEBUG ? performance.now() : 0;
     const work = p.area <= 1600
-      ? { probes: 20000, nodes: 200000, flips: 60000, walk: 60000, lns: 0 }
+      ? { probes: 8000, nodes: 5000, flips: 30000, walk: 30000, lns: 0 }
       : p.area <= 3000
-        ? { probes: 30000, nodes: 200000, flips: 150000, walk: 150000, lns: 1600 }
-        : { probes: 8000, nodes: 300, flips: 100000, walk: 120000, lns: 1600 };
+        ? { probes: 4000, nodes: 1000, flips: 50000, walk: 50000, lns: 400 }
+        : { probes: 1600, nodes: 80, flips: 30000, walk: 40000, lns: 600 };
     const { grid, solved, puzzle } = solvePuzzle(p.text, work);
     const ok = verify(grid, puzzle);
     log(`${p.id} ${puzzle.W}x${puzzle.H} solved=${solved} verified=${ok} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
