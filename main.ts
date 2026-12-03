@@ -942,6 +942,9 @@ function localSearch(base, seedText, budget, info) {
 
   const rowBlocks = base.rowBlocks;
   const colBlocks = base.colBlocks;
+  const noiseArg = process.argv.find((a) => a.startsWith("--ls-noise"));
+  const NOISE = noiseArg ? (noiseArg.includes("=") ? parseFloat(noiseArg.split("=")[1]) : 3.0) : 3.0;
+  let curNoise = NOISE;
 
   function getRow(r) { for (let c = 0; c < W; c++) { line[c] = cur[r * W + c]; fx[c] = fixed[r * W + c]; } }
   function getCol(c) { for (let r = 0; r < H; r++) { line[r] = cur[r * W + c]; fx[r] = fixed[r * W + c]; } }
@@ -1010,8 +1013,8 @@ function localSearch(base, seedText, budget, info) {
     for (let r = 0; r < H; r++) {
       for (let c = 0; c < W; c++) {
         fx[c] = fixed[r * W + c];
-        w0[c] = mg0[r * W + c];
-        w1[c] = mg1[r * W + c];
+        w0[c] = mg0[r * W + c] + (curNoise ? rng() * curNoise : 0);
+        w1[c] = mg1[r * W + c] + (curNoise ? rng() * curNoise : 0);
       }
       const p = weightedPlacement(rowBlocks[r], w0.subarray(0, W), w1.subarray(0, W), fx.subarray(0, W), W);
       budget.left--;
@@ -1031,8 +1034,8 @@ function localSearch(base, seedText, budget, info) {
     for (let c = 0; c < W; c++) {
       for (let r = 0; r < H; r++) {
         fx[r] = fixed[r * W + c];
-        w0[r] = mg0[r * W + c];
-        w1[r] = mg1[r * W + c];
+        w0[r] = mg0[r * W + c] + (curNoise ? rng() * curNoise : 0);
+        w1[r] = mg1[r * W + c] + (curNoise ? rng() * curNoise : 0);
       }
       const p = weightedPlacement(colBlocks[c], w0.subarray(0, H), w1.subarray(0, H), fx.subarray(0, H), H);
       budget.left--;
@@ -1079,7 +1082,10 @@ function localSearch(base, seedText, budget, info) {
     let stall = 0;
     let localBest = energy;
     const snapshot = Int8Array.from(cur);
+    let sweepsInRestart = 0;
     while (energy > 0 && budget.left > 0 && stall < 60) {
+      sweepsInRestart++;
+      curNoise = NOISE;
       if (rowsMode) sweepRows(); else sweepCols();
       energy = rowsMode ? colEnergy() : rowEnergy();
       if (energy < localBest) {
@@ -1583,7 +1589,7 @@ function main() {
       ? { probes: 8000, nodes: 5000, flips: 30000, walk: 30000, lns: 0 }
       : p.area <= 3000
         ? { probes: 4000, nodes: 1000, flips: 50000, walk: 50000, lns: 400 }
-        : { probes: 1600, nodes: 80, flips: 30000, walk: 40000, lns: 600 };
+        : { probes: 1600, nodes: 80, flips: 90000, walk: 50000, lns: 600 };
     const { grid, solved, puzzle } = solvePuzzle(p.text, work);
     const ok = verify(grid, puzzle);
     log(`${p.id} ${puzzle.W}x${puzzle.H} solved=${solved} verified=${ok} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
