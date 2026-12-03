@@ -20,8 +20,10 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const INPUT_DIR = "/input";
-const OUTPUT_DIR = "/output";
+// Input/output roots: the harness may point these elsewhere via environment
+// (process driver); in the sandbox they are the /input and /output mounts.
+const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 
 // Cell states.
 const UNKNOWN = -1;
