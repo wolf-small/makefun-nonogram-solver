@@ -1,509 +1,23 @@
-// Nonogram solver entry for make.fun's "Build the best nonogram solver" bounty.
-//
-// Approach:
-//   1. Line solving by dynamic programming over a small automaton that scans
-//      a row/column left to right tracking (blocks placed, current run).
-//      Forward + backward reachability gives, for every cell, whether it can
-//      still be filled and/or empty in some completion of the line; cells
-//      with only one feasible value are forced. Each line's automaton
-//      (states + transitions) is precomputed once per puzzle.
-//   2. Constraint propagation: forced cells dirty their perpendicular lines,
-//      which are re-solved until a fixpoint or a contradiction.
-//   3. Depth-first search over the remaining unknowns, branching on a cell
-//      of the line with the fewest remaining placements, majority value
-//      first, propagating at every node. When a search subtree fails fast,
-//      the branch cell's other value is forced (a cheap form of probing).
-//
-// The whole run is deterministic: work is budgeted in line solves, never by
-// the clock, and nothing is read from the environment.
+// Nonogram solver for make.fun bounty nonogram-solver-01-run-20261202.
+// Reads /input/<id>/puzzle.txt, writes /output/<id>/solution.txt.
+// Method: automaton-DP line solving + constraint propagation, root probing,
+// depth-first search branching on whole line placements, and a deterministic
+// cell-flip local search as fallback for large puzzles. All budgets are
+// counted in work units (search nodes, probe calls, flip evaluations), never
+// in wall-clock time, so two runs produce byte-identical output.
 
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync, mkdirSync, chmodSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-// Input/output roots: the harness may point these elsewhere via environment
-// (process driver); in the sandbox they are the /input and /output mounts.
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? "/input";
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-
-// Cell states.
-const UNKNOWN = -1;
-const EMPTY = 0;
-const FILLED = 1;
-
-// Work budget, counted in line solves, shared over the whole set. Calibrated
-// so the practice set finishes well inside the 60 s wall on this machine;
-// the grader's sandbox is slower, so keep a wide margin.
-const TOTAL_WORK_BUDGET = 700000;
-
-interface Puzzle {
-  width: number;
-  height: number;
-  rowClues: number[][];
-  colClues: number[][];
+const DEBUG = process.argv.includes("--debug");
+function log(...args) {
+  if (DEBUG) console.error(...args);
 }
 
-function parsePuzzle(text: string): Puzzle {
-  const lines = text.split("\n");
-  const head = lines[0].trim().split(/\s+/).map(Number);
-  const width = head[0];
-  const height = head[1];
-  const parseClue = (s: string | undefined): number[] => {
-    if (s === undefined) return [];
-    const t = s.trim();
-    if (t === "" || t === "0") return [];
-    return t.split(/\s+/).map(Number).filter((n) => n > 0);
-  };
-  const rowClues: number[][] = [];
-  for (let r = 0; r < height; r++) rowClues.push(parseClue(lines[1 + r]));
-  const colClues: number[][] = [];
-  for (let c = 0; c < width; c++) colClues.push(parseClue(lines[1 + height + c]));
-  return { width, height, rowClues, colClues };
-}
-
-// ---------------------------------------------------------------------------
-// Line automaton
-// ---------------------------------------------------------------------------
-//
-// State (j, r): j blocks fully placed, r = length of the ongoing run of
-// block j (r = 0 means "between blocks"). Transitions on a cell value:
-//   0: (j, 0) -> (j, 0);  (j, B[j]) -> (j + 1, 0)
-//   1: (j, r) -> (j, r + 1) when r < B[j]
-// Accepting end states: (k, 0), and (k - 1, B[k - 1]) (last block ends flush
-// with the line end).
-
-interface LineProgram {
-  clueKey: string; // clue as text, used in the line-result cache key
-  states: number; // number of valid states
-  trans0: Int32Array; // next state on empty cell, -1 = impossible
-  trans1: Int32Array; // next state on filled cell, -1 = impossible
-  accept: Uint8Array;
-  start: number;
-  emptyClue: boolean;
-}
-
-function buildLineProgram(clue: number[]): LineProgram {
-  const k = clue.length;
-  if (k === 0) {
-    return {
-      states: 1,
-      trans0: new Int32Array([0]),
-      trans1: new Int32Array([-1]),
-      accept: new Uint8Array([1]),
-      start: 0,
-      emptyClue: true,
-      clueKey: "",
-    };
-  }
-  // Enumerate valid states: (j, 0) for j in 0..k, and (j, r) for 1<=r<=B[j].
-  const indexOf = new Map<string, number>();
-  const js: number[] = [];
-  const rs: number[] = [];
-  const add = (j: number, r: number): number => {
-    const key = j + "," + r;
-    let idx = indexOf.get(key);
-    if (idx === undefined) {
-      idx = js.length;
-      indexOf.set(key, idx);
-      js.push(j);
-      rs.push(r);
-    }
-    return idx;
-  };
-  for (let j = 0; j <= k; j++) add(j, 0);
-  for (let j = 0; j < k; j++) for (let r = 1; r <= clue[j]; r++) add(j, r);
-  const states = js.length;
-  const trans0 = new Int32Array(states).fill(-1);
-  const trans1 = new Int32Array(states).fill(-1);
-  const accept = new Uint8Array(states);
-  for (let s = 0; s < states; s++) {
-    const j = js[s];
-    const r = rs[s];
-    if (r === 0) trans0[s] = add(j, 0);
-    else if (r === clue[j]) trans0[s] = add(j + 1, 0);
-    if (j < k && r < clue[j]) trans1[s] = add(j, r + 1);
-    if ((j === k && r === 0) || (j === k - 1 && r === clue[j])) accept[s] = 1;
-  }
-  return { states, trans0, trans1, accept, start: add(0, 0), emptyClue: false, clueKey: clue.join(" ") };
-}
-
-// Placement counts are effectively uncapped (max ~2^70 for our line lengths,
-// far below 1e300) so heuristic ordering sees real differences between lines.
-const PLACEMENT_CAP = 1e300;
-
-// Scratch buffers reused by every line solve (single-threaded, and solveLine
-// never calls itself, so sharing is safe). Sized for lines up to 256 cells
-// and 256 automaton states; larger lines fall back to fresh allocation.
-const SCRATCH_SIZE = 256 * 256;
-const scratchForward = new Uint8Array(SCRATCH_SIZE);
-const scratchBackward = new Uint8Array(SCRATCH_SIZE);
-const scratchCounts = new Float64Array(SCRATCH_SIZE);
-
-interface LineResult {
-  contradiction: boolean;
-  feasible: Uint8Array; // per cell bitmask: 1 = empty feasible, 2 = filled
-  placements: number;
-}
-
-// Solve one line in place: cells are grid[start + i*step] for i in 0..n-1.
-function solveLineUncached(
-  grid: Int8Array,
-  start: number,
-  step: number,
-  n: number,
-  prog: LineProgram,
-  feasible: Uint8Array,
-): LineResult {
-  const S = prog.states;
-  const { trans0, trans1, accept } = prog;
-  const need = (n + 1) * S;
-  const forward = need <= SCRATCH_SIZE ? scratchForward : new Uint8Array(need);
-  const counts = need <= SCRATCH_SIZE ? scratchCounts : new Float64Array(need);
-  forward.fill(0, 0, need);
-  counts.fill(0, 0, need);
-  forward[prog.start] = 1;
-  counts[prog.start] = 1;
-  for (let i = 0; i < n; i++) {
-    const cell = grid[start + i * step];
-    const fo = i * S;
-    const no = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      if (!forward[fo + s]) continue;
-      const ways = counts[fo + s];
-      if (cell !== FILLED) {
-        const t = trans0[s];
-        if (t >= 0) {
-          forward[no + t] = 1;
-          const v = counts[no + t] + ways;
-          counts[no + t] = v > PLACEMENT_CAP ? PLACEMENT_CAP : v;
-        }
-      }
-      if (cell !== EMPTY) {
-        const t = trans1[s];
-        if (t >= 0) {
-          forward[no + t] = 1;
-          const v = counts[no + t] + ways;
-          counts[no + t] = v > PLACEMENT_CAP ? PLACEMENT_CAP : v;
-        }
-      }
-    }
-  }
-  let placements = 0;
-  let anyAccept = false;
-  const lastOff = n * S;
-  for (let s = 0; s < S; s++) {
-    if (accept[s] && forward[lastOff + s]) {
-      anyAccept = true;
-      placements += counts[lastOff + s];
-    }
-  }
-  if (!anyAccept) return { contradiction: true, feasible, placements: 0 };
-  if (placements > PLACEMENT_CAP) placements = PLACEMENT_CAP;
-
-  const backward = need <= SCRATCH_SIZE ? scratchBackward : new Uint8Array(need);
-  backward.fill(0, 0, need);
-  for (let s = 0; s < S; s++) if (accept[s]) backward[lastOff + s] = 1;
-  for (let i = n - 1; i >= 0; i--) {
-    const cell = grid[start + i * step];
-    const bo = i * S;
-    const no = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      let ok = false;
-      if (cell !== FILLED) {
-        const t = trans0[s];
-        if (t >= 0 && backward[no + t]) ok = true;
-      }
-      if (!ok && cell !== EMPTY) {
-        const t = trans1[s];
-        if (t >= 0 && backward[no + t]) ok = true;
-      }
-      if (ok) backward[bo + s] = 1;
-    }
-  }
-
-  for (let i = 0; i < n; i++) {
-    const cell = grid[start + i * step];
-    let mask = 0;
-    const fo = i * S;
-    const bo = (i + 1) * S;
-    for (let s = 0; s < S && mask !== 3; s++) {
-      if (!forward[fo + s]) continue;
-      if (cell !== FILLED) {
-        const t = trans0[s];
-        if (t >= 0 && backward[bo + t]) mask |= 1;
-      }
-      if (cell !== EMPTY) {
-        const t = trans1[s];
-        if (t >= 0 && backward[bo + t]) mask |= 2;
-      }
-    }
-    feasible[i] = mask;
-    if (mask === 0) return { contradiction: true, feasible, placements: 0 };
-  }
-  return { contradiction: false, feasible, placements };
-}
-
-// Line-result cache: probing and backtracking re-solve the same line states
-// many times. Keyed by clue + cell pattern; cleared per puzzle and whenever
-// it grows past a bound (results are identical with or without the cache).
-const lineCache = new Map<string, { contradiction: boolean; placements: number; feas: Uint8Array }>();
-const LINE_CACHE_MAX = 500000;
-
-function solveLine(
-  grid: Int8Array,
-  start: number,
-  step: number,
-  n: number,
-  prog: LineProgram,
-  feasible: Uint8Array,
-): LineResult {
-  let key = prog.clueKey + "|";
-  for (let i = 0; i < n; i++) key += grid[start + i * step] + ",";
-  const hit = lineCache.get(key);
-  if (hit) {
-    feasible.set(hit.feas.subarray(0, n));
-    return { contradiction: hit.contradiction, feasible, placements: hit.placements };
-  }
-  const res = solveLineUncached(grid, start, step, n, prog, feasible);
-  if (lineCache.size >= LINE_CACHE_MAX) lineCache.clear();
-  lineCache.set(key, { contradiction: res.contradiction, placements: res.placements, feas: feasible.slice(0, n) });
-  return res;
-}
-
-// ---------------------------------------------------------------------------
-// Local search (min-conflicts over cells, cost = min flips per line)
-// ---------------------------------------------------------------------------
-//
-// For a fully assigned line, the cost is the minimum number of cell flips
-// that would make it satisfy its clue (automaton DP with flip costs). The
-// same DP pair gives, for every cell, the cost change if that cell flips.
-
-const scratchCostF = new Float64Array(SCRATCH_SIZE);
-const scratchCostB = new Float64Array(SCRATCH_SIZE);
-
-// Returns the line's min-flip cost; outDelta[i] = cost change (this line
-// only) if cell i flips. Cells are read from grid[start + i*step] and must
-// be EMPTY or FILLED (no UNKNOWN).
-function lineFlipCosts(
-  grid: Int8Array,
-  start: number,
-  step: number,
-  n: number,
-  prog: LineProgram,
-  outDelta: Float64Array,
-): number {
-  const S = prog.states;
-  const { trans0, trans1, accept } = prog;
-  const need = (n + 1) * S;
-  const F = need <= SCRATCH_SIZE ? scratchCostF : new Float64Array(need);
-  const B = need <= SCRATCH_SIZE ? scratchCostB : new Float64Array(need);
-  const INF = 1e9;
-  F.fill(INF, 0, need);
-  B.fill(INF, 0, need);
-  F[prog.start] = 0;
-  for (let i = 0; i < n; i++) {
-    const cur = grid[start + i * step];
-    const fo = i * S;
-    const no = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      const base = F[fo + s];
-      if (base >= INF) continue;
-      const t0 = trans0[s];
-      if (t0 >= 0) {
-        const v = base + (cur === FILLED ? 1 : 0);
-        if (v < F[no + t0]) F[no + t0] = v;
-      }
-      const t1 = trans1[s];
-      if (t1 >= 0) {
-        const v = base + (cur === EMPTY ? 1 : 0);
-        if (v < F[no + t1]) F[no + t1] = v;
-      }
-    }
-  }
-  const lastOff = n * S;
-  let lineCost = INF;
-  for (let s = 0; s < S; s++) if (accept[s]) B[lastOff + s] = 0;
-  for (let s = 0; s < S; s++) if (accept[s] && F[lastOff + s] < lineCost) lineCost = F[lastOff + s];
-  for (let i = n - 1; i >= 0; i--) {
-    const cur = grid[start + i * step];
-    const bo = i * S;
-    const no = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      let best = INF;
-      const t0 = trans0[s];
-      if (t0 >= 0) {
-        const v = (cur === FILLED ? 1 : 0) + B[no + t0];
-        if (v < best) best = v;
-      }
-      const t1 = trans1[s];
-      if (t1 >= 0) {
-        const v = (cur === EMPTY ? 1 : 0) + B[no + t1];
-        if (v < best) best = v;
-      }
-      B[bo + s] = best;
-    }
-  }
-  for (let i = 0; i < n; i++) {
-    const cur = grid[start + i * step];
-    const fo = i * S;
-    const bo = (i + 1) * S;
-    let bestFlip = INF;
-    for (let s = 0; s < S; s++) {
-      const base = F[fo + s];
-      if (base >= INF) continue;
-      // Cost of the best completion where cell i takes the flipped value.
-      const t = cur === FILLED ? trans0[s] : trans1[s];
-      if (t >= 0) {
-        const v = base + 1 + B[bo + t];
-        if (v < bestFlip) bestFlip = v;
-      }
-    }
-    outDelta[i] = bestFlip - lineCost;
-  }
-  return lineCost;
-}
-
-// Sample one valid placement of a line respecting fixed cells (grid values
-// EMPTY/FILLED are fixed, UNKNOWN are free), choosing by PRNG among feasible
-// values. Writes the placement into out[0..n-1] as EMPTY/FILLED.
-function samplePlacement(
-  grid: Int8Array,
-  start: number,
-  step: number,
-  n: number,
-  prog: LineProgram,
-  out: Int8Array,
-  rand: () => number,
-): void {
-  const S = prog.states;
-  const { trans0, trans1, accept } = prog;
-  const need = (n + 1) * S;
-  const backward = need <= SCRATCH_SIZE ? scratchBackward : new Uint8Array(need);
-  backward.fill(0, 0, need);
-  const lastOff = n * S;
-  for (let s = 0; s < S; s++) if (accept[s]) backward[lastOff + s] = 1;
-  for (let i = n - 1; i >= 0; i--) {
-    const cell = grid[start + i * step];
-    const bo = i * S;
-    const no = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      let ok = false;
-      if (cell !== FILLED) {
-        const t = trans0[s];
-        if (t >= 0 && backward[no + t]) ok = true;
-      }
-      if (!ok && cell !== EMPTY) {
-        const t = trans1[s];
-        if (t >= 0 && backward[no + t]) ok = true;
-      }
-      if (ok) backward[bo + s] = 1;
-    }
-  }
-  let state = prog.start;
-  for (let i = 0; i < n; i++) {
-    const cell = grid[start + i * step];
-    const no = (i + 1) * S;
-    const can0 = cell !== FILLED && trans0[state] >= 0 && backward[no + trans0[state]] === 1;
-    const can1 = cell !== EMPTY && trans1[state] >= 0 && backward[no + trans1[state]] === 1;
-    let v: number;
-    if (can0 && can1) v = rand() < 0.5 ? EMPTY : FILLED;
-    else v = can1 ? FILLED : EMPTY;
-    out[i] = v;
-    state = v === FILLED ? trans1[state] : trans0[state];
-  }
-}
-
-// Find a placement of a line minimizing the sum of per-cell costs
-// (cost0[i] if cell i is empty, cost1[i] if filled), respecting fixed cells
-// (grid values EMPTY/FILLED where fixedMask is 1). Writes EMPTY/FILLED into
-// out[0..n-1]. Ties are broken by rand. Returns the placement's total cost.
-function minCostPlacement(
-  grid: Int8Array,
-  start: number,
-  step: number,
-  n: number,
-  prog: LineProgram,
-  fixedMask: Uint8Array,
-  cost0: Float64Array,
-  cost1: Float64Array,
-  out: Int8Array,
-  rand: () => number,
-): number {
-  const S = prog.states;
-  const { trans0, trans1, accept } = prog;
-  const need = (n + 1) * S;
-  const F = need <= SCRATCH_SIZE ? scratchCostF : new Float64Array(need);
-  const INF = 1e18;
-  F.fill(INF, 0, need);
-  F[prog.start] = 0;
-  for (let i = 0; i < n; i++) {
-    const idx = start + i * step;
-    const fixed = fixedMask[idx] === 1;
-    const cur = grid[idx];
-    const fo = i * S;
-    const no = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      const base = F[fo + s];
-      if (base >= INF) continue;
-      if (!fixed || cur === EMPTY) {
-        const t = trans0[s];
-        if (t >= 0) {
-          const v = base + cost0[i];
-          if (v < F[no + t]) F[no + t] = v;
-        }
-      }
-      if (!fixed || cur === FILLED) {
-        const t = trans1[s];
-        if (t >= 0) {
-          const v = base + cost1[i];
-          if (v < F[no + t]) F[no + t] = v;
-        }
-      }
-    }
-  }
-  const lastOff = n * S;
-  let bestState = -1;
-  let bestCost = INF;
-  for (let s = 0; s < S; s++) {
-    if (accept[s] && F[lastOff + s] < bestCost) {
-      bestCost = F[lastOff + s];
-      bestState = s;
-    }
-  }
-  // Traceback: walk states backward, collecting candidate predecessors.
-  let state = bestState;
-  for (let i = n - 1; i >= 0; i--) {
-    const idx = start + i * step;
-    const fixed = fixedMask[idx] === 1;
-    const cur = grid[idx];
-    const fo = i * S;
-    const target = F[(i + 1) * S + state];
-    const options: { v: number; s: number }[] = [];
-    for (let s = 0; s < S; s++) {
-      const base = F[fo + s];
-      if (base >= INF) continue;
-      if ((!fixed || cur === EMPTY) && trans0[s] === state && Math.abs(base + cost0[i] - target) < 1e-9) {
-        options.push({ v: EMPTY, s });
-      }
-      if ((!fixed || cur === FILLED) && trans1[s] === state && Math.abs(base + cost1[i] - target) < 1e-9) {
-        options.push({ v: FILLED, s });
-      }
-    }
-    const pick = options[Math.floor(rand() * options.length)] ?? { v: EMPTY, s: state };
-    out[i] = pick.v;
-    state = pick.s;
-  }
-  return bestCost;
-}
-
-// Deterministic PRNG (mulberry32) seeded from the puzzle text.
-function makeRand(seedText: string): () => number {
-  let h = 2166136261;
-  for (let i = 0; i < seedText.length; i++) {
-    h ^= seedText.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  let a = h >>> 0;
-  return () => {
+// ---------- deterministic PRNG (mulberry32) ----------
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return function () {
     a = (a + 0x6d2b79f5) >>> 0;
     let t = a;
     t = Math.imul(t ^ (t >>> 15), t | 1);
@@ -511,74 +25,543 @@ function makeRand(seedText: string): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+function hashText(s) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
 
-// ---------------------------------------------------------------------------
-// Propagation + search
-// ---------------------------------------------------------------------------
+// ---------- puzzle parsing ----------
+// Format: first line "W H", then H row clues, then W column clues.
+// A clue line lists block lengths; "0" or an empty line means no blocks.
+function parsePuzzle(text) {
+  const lines = text.split("\n");
+  const first = lines[0].trim().split(/\s+/).map(Number);
+  const W = first[0];
+  const H = first[1];
+  const rows = [];
+  const cols = [];
+  for (let i = 0; i < H; i++) rows.push(parseClue(lines[1 + i]));
+  for (let i = 0; i < W; i++) cols.push(parseClue(lines[1 + H + i]));
+  return { W, H, rows, cols };
+}
+function parseClue(line) {
+  if (line === undefined) return [];
+  const t = line.trim();
+  if (t === "" || t === "0") return [];
+  return t.split(/\s+/).map(Number).filter((x) => x > 0);
+}
 
+// ---------- line automaton ----------
+// State (j, r): j = index of the block being placed (or next to place),
+// r = how many cells of block j are already filled (0 = not started).
+// nextE / nextF give the successor state for an empty / filled cell, or -1.
+function buildAutomaton(blocks) {
+  const k = blocks.length;
+  const offsets = [];
+  let S = 0;
+  for (let j = 0; j < k; j++) {
+    offsets.push(S);
+    S += blocks[j] + 1; // r = 0..blocks[j]
+  }
+  offsets.push(S); // state (k, 0): all blocks placed
+  S += 1;
+  const nextE = new Int32Array(S).fill(-1);
+  const nextF = new Int32Array(S).fill(-1);
+  const accept = new Uint8Array(S);
+  for (let j = 0; j < k; j++) {
+    const b = blocks[j];
+    for (let r = 0; r <= b; r++) {
+      const s = offsets[j] + r;
+      if (r === 0) nextE[s] = s; // stay before block j
+      else if (r === b) nextE[s] = offsets[j + 1]; // block done, separator
+      if (r < b) nextF[s] = offsets[j] + r + 1;
+      if (j === k - 1 && r === b) accept[s] = 1; // last block ends at line end
+    }
+  }
+  const done = offsets[k];
+  nextE[done] = done;
+  accept[done] = 1;
+  return { S, nextE, nextF, accept, start: 0 };
+}
+
+const COUNT_CAP = 1e15;
+
+// Solve one line against current cell values.
+// vals: Int8Array length n, 0 unknown, 1 filled, 2 empty.
+// Returns null on contradiction, else { forced, count } where forced holds
+// 0/1/2 per cell (0 = not forced) and count is the placement count (capped).
+function solveLine(auto, vals, n) {
+  const { S, nextE, nextF, accept, start } = auto;
+  const fwd = new Uint8Array((n + 1) * S);
+  const cnt = new Float64Array((n + 1) * S);
+  fwd[start] = 1;
+  cnt[start] = 1;
+  for (let i = 0; i < n; i++) {
+    const v = vals[i];
+    const base = i * S;
+    const nb = (i + 1) * S;
+    for (let s = 0; s < S; s++) {
+      if (!fwd[base + s]) continue;
+      const c = cnt[base + s];
+      if (v !== 1) {
+        const t = nextE[s];
+        if (t >= 0) {
+          fwd[nb + t] = 1;
+          cnt[nb + t] = Math.min(COUNT_CAP, cnt[nb + t] + c);
+        }
+      }
+      if (v !== 2) {
+        const t = nextF[s];
+        if (t >= 0) {
+          fwd[nb + t] = 1;
+          cnt[nb + t] = Math.min(COUNT_CAP, cnt[nb + t] + c);
+        }
+      }
+    }
+  }
+  let total = 0;
+  for (let s = 0; s < S; s++) if (accept[s]) total += cnt[n * S + s];
+  if (total === 0) return null;
+  // backward reachability
+  const bwd = new Uint8Array((n + 1) * S);
+  for (let s = 0; s < S; s++) if (accept[s]) bwd[n * S + s] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const v = vals[i];
+    const base = i * S;
+    const nb = (i + 1) * S;
+    for (let s = 0; s < S; s++) {
+      if (!fwd[base + s]) continue;
+      let ok = 0;
+      if (v !== 1) {
+        const t = nextE[s];
+        if (t >= 0 && bwd[nb + t]) ok = 1;
+      }
+      if (!ok && v !== 2) {
+        const t = nextF[s];
+        if (t >= 0 && bwd[nb + t]) ok = 1;
+      }
+      bwd[base + s] = ok;
+    }
+  }
+  const forced = new Int8Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = vals[i];
+    if (v !== 0) {
+      forced[i] = v;
+      continue;
+    }
+    const base = i * S;
+    const nb = (i + 1) * S;
+    let canE = 0;
+    let canF = 0;
+    for (let s = 0; s < S; s++) {
+      if (!fwd[base + s] || !bwd[base + s]) continue;
+      const te = nextE[s];
+      if (te >= 0 && bwd[nb + te]) canE = 1;
+      const tf = nextF[s];
+      if (tf >= 0 && bwd[nb + tf]) canF = 1;
+      if (canE && canF) break;
+    }
+    if (canF && !canE) forced[i] = 1;
+    else if (canE && !canF) forced[i] = 2;
+    else if (!canE && !canF) return null;
+  }
+  return { forced, count: Math.min(total, COUNT_CAP) };
+}
+
+// Enumerate placements of a line (arrays of 1/2), at most `limit`, in a
+// deterministic order (empty-first at each cell).
+function enumeratePlacements(auto, vals, n, limit) {
+  const { S, nextE, nextF, accept, start } = auto;
+  const bwd = new Uint8Array((n + 1) * S);
+  for (let s = 0; s < S; s++) if (accept[s]) bwd[n * S + s] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const v = vals[i];
+    const base = i * S;
+    const nb = (i + 1) * S;
+    for (let s = 0; s < S; s++) {
+      let ok = 0;
+      if (v !== 1) {
+        const t = nextE[s];
+        if (t >= 0 && bwd[nb + t]) ok = 1;
+      }
+      if (!ok && v !== 2) {
+        const t = nextF[s];
+        if (t >= 0 && bwd[nb + t]) ok = 1;
+      }
+      bwd[base + s] = ok;
+    }
+  }
+  const out = [];
+  const cur = new Int8Array(n);
+  (function rec(i, s) {
+    if (out.length >= limit) return;
+    if (i === n) {
+      if (accept[s]) out.push(Int8Array.from(cur));
+      return;
+    }
+    const v = vals[i];
+    if (v !== 1) {
+      const t = nextE[s];
+      if (t >= 0 && bwd[(i + 1) * S + t]) {
+        cur[i] = 2;
+        rec(i + 1, t);
+      }
+    }
+    if (out.length >= limit) return;
+    if (v !== 2) {
+      const t = nextF[s];
+      if (t >= 0 && bwd[(i + 1) * S + t]) {
+        cur[i] = 1;
+        rec(i + 1, t);
+      }
+    }
+  })(0, start);
+  return out;
+}
+
+// Minimum number of flips to make a binary line (0/1) match the clue,
+// honoring fixed cells (fixed: 0 free, 1 must-fill, 2 must-empty).
+// Returns { cost, placement } with placement values 1/2, or null.
+function bestPlacement(auto, cur01, fixed, n) {
+  const { S, nextE, nextF, accept, start } = auto;
+  const INF = 1e9;
+  const dist = new Float64Array((n + 1) * S).fill(INF);
+  const choice = new Int8Array((n + 1) * S);
+  const prev = new Int32Array((n + 1) * S).fill(-1);
+  dist[start] = 0;
+  for (let i = 0; i < n; i++) {
+    const base = i * S;
+    const nb = (i + 1) * S;
+    const fx = fixed[i];
+    const cur = cur01[i]; // 1 filled, 0 empty
+    for (let s = 0; s < S; s++) {
+      const d = dist[base + s];
+      if (d === INF) continue;
+      if (fx !== 1) {
+        const t = nextE[s];
+        if (t >= 0) {
+          const nd = d + (cur === 1 ? 1 : 0);
+          if (nd < dist[nb + t]) {
+            dist[nb + t] = nd;
+            choice[nb + t] = 2;
+            prev[nb + t] = s;
+          }
+        }
+      }
+      if (fx !== 2) {
+        const t = nextF[s];
+        if (t >= 0) {
+          const nd = d + (cur === 1 ? 0 : 1);
+          if (nd < dist[nb + t]) {
+            dist[nb + t] = nd;
+            choice[nb + t] = 1;
+            prev[nb + t] = s;
+          }
+        }
+      }
+    }
+  }
+  let best = INF;
+  let bs = -1;
+  for (let s = 0; s < S; s++) {
+    if (accept[s] && dist[n * S + s] < best) {
+      best = dist[n * S + s];
+      bs = s;
+    }
+  }
+  if (bs < 0) return null;
+  const placement = new Int8Array(n);
+  let s = bs;
+  for (let i = n; i > 0; i--) {
+    placement[i - 1] = choice[i * S + s];
+    s = prev[i * S + s];
+  }
+  return { cost: best, placement };
+}
+
+// ---------- block-DP line solver (fast path for propagation) ----------
+// Boolean forward/backward over (position, blocks placed) with prefix sums
+// for O(1) block feasibility. Writes forced cells into buf.forced and the
+// capped placement count into buf.count. Returns false on contradiction.
+// vals: 0 unknown, 1 filled, 2 empty.
+function solveLineBlock(blocks, vals, n, buf) {
+  const k = blocks.length;
+  const W1 = buf.maxK + 1;
+  const { FA, FB, GA, GB, cntA, cntB, preFill, preEmpty, forced } = buf;
+  preFill[0] = 0;
+  preEmpty[0] = 0;
+  for (let i = 0; i < n; i++) {
+    preFill[i + 1] = preFill[i] + (vals[i] === 1 ? 1 : 0);
+    preEmpty[i + 1] = preEmpty[i] + (vals[i] === 2 ? 1 : 0);
+  }
+  const size = (n + 1) * W1;
+  FA.fill(0, 0, size);
+  FB.fill(0, 0, size);
+  cntA.fill(0, 0, size);
+  cntB.fill(0, 0, size);
+  FA[0] = 1;
+  cntA[0] = 1;
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= k; j++) {
+      const idx = i * W1 + j;
+      const fa = FA[idx];
+      const fb = FB[idx];
+      if (!fa && !fb) continue;
+      if (i < n && vals[i] !== 1) {
+        FA[(i + 1) * W1 + j] = 1;
+        cntA[(i + 1) * W1 + j] = Math.min(COUNT_CAP, cntA[(i + 1) * W1 + j] + cntA[idx] + cntB[idx]);
+      }
+      if (j < k && fa) {
+        const L = blocks[j];
+        if (i + L <= n && preEmpty[i + L] - preEmpty[i] === 0) {
+          FB[(i + L) * W1 + j + 1] = 1;
+          cntB[(i + L) * W1 + j + 1] = Math.min(COUNT_CAP, cntB[(i + L) * W1 + j + 1] + cntA[idx]);
+        }
+      }
+    }
+  }
+  const totalWays = cntA[n * W1 + k] + cntB[n * W1 + k];
+  if (totalWays === 0) return false;
+  buf.count = Math.min(totalWays, COUNT_CAP);
+  GA.fill(0, 0, size);
+  GB.fill(0, 0, size);
+  GA[n * W1 + k] = 1;
+  GB[n * W1 + k] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const emptyOk = vals[i] !== 1;
+    for (let j = 0; j <= k; j++) {
+      const idx = i * W1 + j;
+      GB[idx] = emptyOk && GA[(i + 1) * W1 + j] ? 1 : 0;
+      let ga = emptyOk && GA[(i + 1) * W1 + j] ? 1 : 0;
+      if (!ga && j < k) {
+        const L = blocks[j];
+        if (i + L <= n && preEmpty[i + L] - preEmpty[i] === 0 && GB[(i + L) * W1 + j + 1]) ga = 1;
+      }
+      GA[idx] = ga;
+    }
+  }
+  // canFill via difference array over feasible block placements.
+  const diff = buf.diff;
+  diff.fill(0, 0, n + 1);
+  for (let j = 0; j < k; j++) {
+    const L = blocks[j];
+    for (let s = 0; s + L <= n; s++) {
+      if (FA[s * W1 + j] && preEmpty[s + L] - preEmpty[s] === 0 && GB[(s + L) * W1 + j + 1]) {
+        diff[s]++;
+        diff[s + L]--;
+      }
+    }
+  }
+  let cover = 0;
+  for (let p = 0; p < n; p++) {
+    cover += diff[p];
+    if (vals[p] !== 0) {
+      forced[p] = vals[p];
+      continue;
+    }
+    let canE = 0;
+    for (let j = 0; j <= k; j++) {
+      if ((FA[p * W1 + j] || FB[p * W1 + j]) && GA[(p + 1) * W1 + j]) { canE = 1; break; }
+    }
+    const canF = cover > 0 ? 1 : 0;
+    if (canF && !canE) forced[p] = 1;
+    else if (canE && !canF) forced[p] = 2;
+    else if (!canE && !canF) return false;
+    else forced[p] = 0;
+  }
+  return true;
+}
+
+function makeLineBuf(maxN, maxK) {
+  const size = (maxN + 1) * (maxK + 1);
+  return {
+    maxK,
+    FA: new Uint8Array(size),
+    FB: new Uint8Array(size),
+    GA: new Uint8Array(size),
+    GB: new Uint8Array(size),
+    cntA: new Float64Array(size),
+    cntB: new Float64Array(size),
+    cntGA: new Float64Array(size),
+    cntGB: new Float64Array(size),
+    prob: new Float64Array(maxN),
+    preFill: new Int32Array(maxN + 1),
+    preEmpty: new Int32Array(maxN + 1),
+    diff: new Int32Array(maxN + 1),
+    forced: new Int8Array(maxN),
+    count: 0,
+  };
+}
+
+// Per-cell probability of being filled, over all placements of the line
+// consistent with vals (uniform over placements). Uses forward/backward
+// placement counts from the block DP. Writes into buf.prob; returns total
+// placement count (capped). Assumes the line is consistent.
+function lineCellProbs(blocks, vals, n, buf) {
+  const k = blocks.length;
+  const W1 = buf.maxK + 1;
+  const { cntA, cntB, cntGA, cntGB, preEmpty, prob } = buf;
+  preEmpty[0] = 0;
+  for (let i = 0; i < n; i++) preEmpty[i + 1] = preEmpty[i] + (vals[i] === 2 ? 1 : 0);
+  const size = (n + 1) * W1;
+  cntA.fill(0, 0, size);
+  cntB.fill(0, 0, size);
+  cntA[0] = 1;
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= k; j++) {
+      const idx = i * W1 + j;
+      const ca = cntA[idx];
+      const cb = cntB[idx];
+      if (ca === 0 && cb === 0) continue;
+      if (i < n && vals[i] !== 1) {
+        cntA[(i + 1) * W1 + j] = Math.min(COUNT_CAP, cntA[(i + 1) * W1 + j] + ca + cb);
+      }
+      if (j < k && ca > 0) {
+        const L = blocks[j];
+        if (i + L <= n && preEmpty[i + L] - preEmpty[i] === 0) {
+          cntB[(i + L) * W1 + j + 1] = Math.min(COUNT_CAP, cntB[(i + L) * W1 + j + 1] + ca);
+        }
+      }
+    }
+  }
+  cntGA.fill(0, 0, size);
+  cntGB.fill(0, 0, size);
+  cntGA[n * W1 + k] = 1;
+  cntGB[n * W1 + k] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const emptyOk = vals[i] !== 1;
+    for (let j = 0; j <= k; j++) {
+      const idx = i * W1 + j;
+      cntGB[idx] = emptyOk ? cntGA[(i + 1) * W1 + j] : 0;
+      let ga = emptyOk ? cntGA[(i + 1) * W1 + j] : 0;
+      if (j < k) {
+        const L = blocks[j];
+        if (i + L <= n && preEmpty[i + L] - preEmpty[i] === 0) ga += cntGB[(i + L) * W1 + j + 1];
+      }
+      cntGA[idx] = Math.min(COUNT_CAP, ga);
+    }
+  }
+  const total = cntA[n * W1 + k] + cntB[n * W1 + k];
+  for (let p = 0; p < n; p++) {
+    if (vals[p] === 1) { prob[p] = 1; continue; }
+    if (vals[p] === 2) { prob[p] = 0; continue; }
+    let waysF = 0;
+    for (let j = 0; j < k; j++) {
+      const L = blocks[j];
+      const sMin = Math.max(0, p - L + 1);
+      const sMax = Math.min(p, n - L);
+      for (let s = sMin; s <= sMax; s++) {
+        if (preEmpty[s + L] - preEmpty[s] === 0) {
+          waysF += cntA[s * W1 + j] * cntGB[(s + L) * W1 + j + 1];
+        }
+      }
+    }
+    let waysE = 0;
+    for (let j = 0; j <= k; j++) {
+      waysE += (cntA[p * W1 + j] + cntB[p * W1 + j]) * cntGA[(p + 1) * W1 + j];
+    }
+    const denom = waysF + waysE;
+    prob[p] = denom > 0 ? waysF / denom : 0.5;
+  }
+  return total;
+}
+
+// ---------- solver state ----------
 class Solver {
-  readonly puzzle: Puzzle;
-  grid: Int8Array;
-  workLeft: number;
-  rowProgs: LineProgram[];
-  colProgs: LineProgram[];
-  rowPlacements: Float64Array;
-  colPlacements: Float64Array;
-  private feasibleScratch: Uint8Array;
-
-  constructor(puzzle: Puzzle, workBudget: number) {
-    this.puzzle = puzzle;
-    this.grid = new Int8Array(puzzle.width * puzzle.height).fill(UNKNOWN);
-    this.workLeft = workBudget;
-    this.rowProgs = puzzle.rowClues.map(buildLineProgram);
-    this.colProgs = puzzle.colClues.map(buildLineProgram);
-    this.rowPlacements = new Float64Array(puzzle.height).fill(-1);
-    this.colPlacements = new Float64Array(puzzle.width).fill(-1);
-    this.feasibleScratch = new Uint8Array(Math.max(puzzle.width, puzzle.height));
+  constructor(puzzle) {
+    this.W = puzzle.W;
+    this.H = puzzle.H;
+    this.rowAuto = puzzle.rows.map(buildAutomaton);
+    this.colAuto = puzzle.cols.map(buildAutomaton);
+    this.rowBlocks = puzzle.rows;
+    this.colBlocks = puzzle.cols;
+    this.grid = new Int8Array(this.W * this.H); // 0 unknown, 1 filled, 2 empty
+    this.rowCount = new Float64Array(this.H).fill(COUNT_CAP);
+    this.colCount = new Float64Array(this.W).fill(COUNT_CAP);
+    this.unknown = this.W * this.H;
+    this.scratch = new Int8Array(Math.max(this.W, this.H));
+    let maxK = 0;
+    for (const b of puzzle.rows) maxK = Math.max(maxK, b.length);
+    for (const b of puzzle.cols) maxK = Math.max(maxK, b.length);
+    this.lineBuf = makeLineBuf(Math.max(this.W, this.H), maxK);
   }
 
-  // Propagate to a fixpoint. Returns false on contradiction.
-  propagate(dirtyRows: Set<number>, dirtyCols: Set<number>): boolean {
-    const { width, height } = this.puzzle;
-    const feasible = this.feasibleScratch;
-    while (dirtyRows.size > 0 || dirtyCols.size > 0) {
-      if (this.workLeft <= 0) return true; // budget spent: stop, keep partial grid
-      if (dirtyRows.size > 0) {
-        const r = dirtyRows.values().next().value as number;
-        dirtyRows.delete(r);
-        this.workLeft--;
-        const res = solveLine(this.grid, r * width, 1, width, this.rowProgs[r], feasible);
-        if (res.contradiction) return false;
-        this.rowPlacements[r] = res.placements;
-        for (let c = 0; c < width; c++) {
-          const idx = r * width + c;
-          if (this.grid[idx] !== UNKNOWN) continue;
-          const m = feasible[c];
-          if (m === 1) {
-            this.grid[idx] = EMPTY;
-            dirtyCols.add(c);
-          } else if (m === 2) {
-            this.grid[idx] = FILLED;
-            dirtyCols.add(c);
+  clone() {
+    const s = Object.create(Solver.prototype);
+    s.W = this.W;
+    s.H = this.H;
+    s.rowAuto = this.rowAuto;
+    s.colAuto = this.colAuto;
+    s.rowBlocks = this.rowBlocks;
+    s.colBlocks = this.colBlocks;
+    s.grid = Int8Array.from(this.grid);
+    s.rowCount = Float64Array.from(this.rowCount);
+    s.colCount = Float64Array.from(this.colCount);
+    s.unknown = this.unknown;
+    s.scratch = new Int8Array(Math.max(this.W, this.H));
+    s.lineBuf = this.lineBuf;
+    return s;
+  }
+
+  getRow(r, out) {
+    const { W, grid } = this;
+    const base = r * W;
+    for (let c = 0; c < W; c++) out[c] = grid[base + c];
+  }
+  getCol(c, out) {
+    const { W, H, grid } = this;
+    for (let r = 0; r < H; r++) out[r] = grid[r * W + c];
+  }
+
+  // Propagate forced cells until fixpoint. Returns false on contradiction.
+  propagate(dirtyRows, dirtyCols) {
+    const { W, H } = this;
+    const rowQ = dirtyRows ? Uint8Array.from(dirtyRows) : new Uint8Array(H).fill(1);
+    const colQ = dirtyCols ? Uint8Array.from(dirtyCols) : new Uint8Array(W).fill(1);
+    let rowPending = 0;
+    let colPending = 0;
+    for (let i = 0; i < H; i++) rowPending += rowQ[i];
+    for (let i = 0; i < W; i++) colPending += colQ[i];
+    const vals = this.scratch;
+    while (rowPending > 0 || colPending > 0) {
+      while (rowPending > 0) {
+        let r = -1;
+        for (let i = 0; i < H; i++) if (rowQ[i]) { r = i; break; }
+        rowQ[r] = 0;
+        rowPending--;
+        this.getRow(r, vals);
+        if (!solveLineBlock(this.rowBlocks[r], vals.subarray(0, W), W, this.lineBuf)) return false;
+        this.rowCount[r] = this.lineBuf.count;
+        const base = r * W;
+        for (let c = 0; c < W; c++) {
+          const f = this.lineBuf.forced[c];
+          if (f !== 0 && this.grid[base + c] === 0) {
+            this.grid[base + c] = f;
+            this.unknown--;
+            if (!colQ[c]) { colQ[c] = 1; colPending++; }
           }
         }
-      } else {
-        const c = dirtyCols.values().next().value as number;
-        dirtyCols.delete(c);
-        this.workLeft--;
-        const res = solveLine(this.grid, c, width, height, this.colProgs[c], feasible);
-        if (res.contradiction) return false;
-        this.colPlacements[c] = res.placements;
-        for (let r = 0; r < height; r++) {
-          const idx = r * width + c;
-          if (this.grid[idx] !== UNKNOWN) continue;
-          const m = feasible[r];
-          if (m === 1) {
-            this.grid[idx] = EMPTY;
-            dirtyRows.add(r);
-          } else if (m === 2) {
-            this.grid[idx] = FILLED;
-            dirtyRows.add(r);
+      }
+      while (colPending > 0) {
+        let c = -1;
+        for (let i = 0; i < W; i++) if (colQ[i]) { c = i; break; }
+        colQ[c] = 0;
+        colPending--;
+        this.getCol(c, vals);
+        if (!solveLineBlock(this.colBlocks[c], vals.subarray(0, H), H, this.lineBuf)) return false;
+        this.colCount[c] = this.lineBuf.count;
+        for (let r = 0; r < H; r++) {
+          const f = this.lineBuf.forced[r];
+          const idx = r * W + c;
+          if (f !== 0 && this.grid[idx] === 0) {
+            this.grid[idx] = f;
+            this.unknown--;
+            if (!rowQ[r]) { rowQ[r] = 1; rowPending++; }
           }
         }
       }
@@ -586,395 +569,1035 @@ class Solver {
     return true;
   }
 
-  // Probing: for an unknown cell, propagate with the cell filled and with
-  // the cell empty. A contradiction on one side forces the other value;
-  // cells that come out the same on both sides are forced too (intersection
-  // probing). Cells are probed most-constrained first. Stops when a pass
-  // makes no progress, when workLeft reaches the reserve, or when this call
-  // has spent workCap line solves.
-  // Returns false if the base grid itself is contradictory.
-  private probe(reserve: number, workCap: number): boolean {
-    const { width } = this.puzzle;
-    const floor = Math.max(reserve, this.workLeft - workCap);
-    let progress = true;
-    while (progress && this.workLeft > floor) {
-      progress = false;
-      // Order unknown cells by the placements of their tighter line.
-      const cells: number[] = [];
-      for (let idx = 0; idx < this.grid.length; idx++) {
-        if (this.grid[idx] === UNKNOWN) cells.push(idx);
+  setCell(r, c, v) {
+    const idx = r * this.W + c;
+    if (this.grid[idx] === 0) {
+      this.grid[idx] = v;
+      this.unknown--;
+    }
+  }
+
+  applyPlacement(isRow, idx, placement) {
+    const { W, H } = this;
+    if (isRow) {
+      const base = idx * W;
+      for (let c = 0; c < W; c++) {
+        const cur = this.grid[base + c];
+        if (cur !== 0 && cur !== placement[c]) return false;
+        if (cur === 0) { this.grid[base + c] = placement[c]; this.unknown--; }
       }
-      cells.sort((a, b) => {
-        const ra = Math.floor(a / width);
-        const ca = a % width;
-        const rb = Math.floor(b / width);
-        const cb = b % width;
-        const pa = Math.min(
-          this.rowPlacements[ra] < 0 ? PLACEMENT_CAP : this.rowPlacements[ra],
-          this.colPlacements[ca] < 0 ? PLACEMENT_CAP : this.colPlacements[ca],
-        );
-        const pb = Math.min(
-          this.rowPlacements[rb] < 0 ? PLACEMENT_CAP : this.rowPlacements[rb],
-          this.colPlacements[cb] < 0 ? PLACEMENT_CAP : this.colPlacements[cb],
-        );
-        return pa - pb;
-      });
-      for (const idx of cells) {
-        if (this.workLeft <= floor) break;
-        if (this.grid[idx] !== UNKNOWN) continue;
-        const r = Math.floor(idx / width);
-        const c = idx % width;
-        const base = this.grid.slice();
-        const baseRowP = this.rowPlacements.slice();
-        const baseColP = this.colPlacements.slice();
-
-        this.grid[idx] = FILLED;
-        const okFilled = this.propagate(new Set([r]), new Set([c]));
-        const gridFilled = okFilled ? this.grid.slice() : null;
-
-        this.grid.set(base);
-        this.rowPlacements.set(baseRowP);
-        this.colPlacements.set(baseColP);
-        this.grid[idx] = EMPTY;
-        const okEmpty = this.propagate(new Set([r]), new Set([c]));
-        const gridEmpty = okEmpty ? this.grid.slice() : null;
-
-        this.grid.set(base);
-        this.rowPlacements.set(baseRowP);
-        this.colPlacements.set(baseColP);
-
-        if (!okFilled && !okEmpty) return false;
-        if (!okFilled || !okEmpty) {
-          this.grid[idx] = okFilled ? FILLED : EMPTY;
-          if (!this.propagate(new Set([r]), new Set([c]))) return false;
-          progress = true;
-          continue;
-        }
-        // Intersection: cells known and equal on both sides are forced.
-        const forcedRows = new Set<number>();
-        const forcedCols = new Set<number>();
-        for (let i = 0; i < this.grid.length; i++) {
-          if (this.grid[i] !== UNKNOWN) continue;
-          const a = gridFilled![i];
-          const b = gridEmpty![i];
-          if (a !== UNKNOWN && a === b) {
-            this.grid[i] = a;
-            forcedRows.add(Math.floor(i / width));
-            forcedCols.add(i % width);
-          }
-        }
-        if (forcedRows.size > 0 || forcedCols.size > 0) {
-          if (!this.propagate(forcedRows, forcedCols)) return false;
-          progress = true;
-        }
+    } else {
+      for (let r = 0; r < H; r++) {
+        const id = r * W + idx;
+        const cur = this.grid[id];
+        if (cur !== 0 && cur !== placement[r]) return false;
+        if (cur === 0) { this.grid[id] = placement[r]; this.unknown--; }
       }
     }
     return true;
   }
 
-  private unknownCount(): number {
-    let n = 0;
-    for (let i = 0; i < this.grid.length; i++) if (this.grid[i] === UNKNOWN) n++;
-    return n;
+  lineVals(isRow, idx) {
+    const out = new Int8Array(isRow ? this.W : this.H);
+    if (isRow) this.getRow(idx, out);
+    else this.getCol(idx, out);
+    return out;
   }
 
-  // Choose a branching cell: unknown cell on the line (row or column) with
-  // the fewest remaining placements; ties broken by the perpendicular line.
-  private chooseCell(): number {
-    const { width } = this.puzzle;
-    let best = -1;
-    let bestScore = Infinity;
-    for (let idx = 0; idx < this.grid.length; idx++) {
-      if (this.grid[idx] !== UNKNOWN) continue;
-      const r = Math.floor(idx / width);
-      const c = idx % width;
-      const rp = this.rowPlacements[r] < 0 ? PLACEMENT_CAP : this.rowPlacements[r];
-      const cp = this.colPlacements[c] < 0 ? PLACEMENT_CAP : this.colPlacements[c];
-      const score = Math.log(Math.min(rp, cp) + 1) * 100 + Math.log(Math.max(rp, cp) + 1);
-      if (score < bestScore) {
-        bestScore = score;
-        best = idx;
-      }
+  pickBranchLine() {
+    let best = null;
+    let bestCount = Infinity;
+    for (let r = 0; r < this.H; r++) {
+      const cnt = this.rowCount[r];
+      if (cnt >= 2 && cnt < bestCount) { bestCount = cnt; best = { isRow: true, idx: r, count: cnt }; }
+    }
+    for (let c = 0; c < this.W; c++) {
+      const cnt = this.colCount[c];
+      if (cnt >= 2 && cnt < bestCount) { bestCount = cnt; best = { isRow: false, idx: c, count: cnt }; }
     }
     return best;
   }
 
-  // Fraction of completions of the cell's row in which the cell is filled.
-  private filledFraction(idx: number): number {
-    const { width } = this.puzzle;
-    const r = Math.floor(idx / width);
-    const saved = this.grid[idx];
-    this.grid[idx] = FILLED;
-    const withFilled = solveLine(this.grid, r * width, 1, width, this.rowProgs[r], this.feasibleScratch).placements;
-    this.grid[idx] = EMPTY;
-    const withEmpty = solveLine(this.grid, r * width, 1, width, this.rowProgs[r], this.feasibleScratch).placements;
-    this.grid[idx] = saved;
-    this.workLeft -= 2;
-    if (withFilled + withEmpty === 0) return 0.5;
-    return withFilled / (withFilled + withEmpty);
-  }
-
-  private search(depth: number): boolean {
-    if (this.unknownCount() === 0) return true;
-    if (this.workLeft <= 0) return false;
-    // Probe at every node. At the root, run probing to (near) closure: it is
-    // by far the strongest inference on loose puzzles. Deeper nodes get a
-    // shrinking cap so the search itself keeps most of the budget.
-    const cap = depth === 0 ? Math.floor(this.workLeft * 0.9) : Math.max(500, 16000 >> depth);
-    if (!this.probe(0, cap)) return false;
-    if (this.unknownCount() === 0) return true;
-    if (this.workLeft <= 0) return false;
-    const idx = this.chooseCell();
-    if (idx < 0) return true;
-    const { width } = this.puzzle;
-    const r = Math.floor(idx / width);
-    const c = idx % width;
-    const frac = this.filledFraction(idx);
-    const order = frac >= 0.5 ? [FILLED, EMPTY] : [EMPTY, FILLED];
-    for (const v of order) {
-      const saved = this.grid.slice();
-      const savedRowP = this.rowPlacements.slice();
-      const savedColP = this.colPlacements.slice();
-      this.grid[idx] = v;
-      if (this.propagate(new Set([r]), new Set([c])) && this.search(depth + 1)) return true;
-      this.grid.set(saved);
-      this.rowPlacements.set(savedRowP);
-      this.colPlacements.set(savedColP);
-      if (this.workLeft <= 0) return false;
-    }
-    return false;
-  }
-
-  // Alternating re-placement local search over the cells propagation left
-  // unknown. Cost of a line = min flips to satisfy its clue. Each sweep
-  // computes, for every cell, the pressure from its perpendicular line
-  // (how much that line's cost would change if the cell took each value),
-  // then re-places every line of the other orientation optimally against
-  // those pressures. A sweep leaves its own orientation fully satisfied;
-  // alternating sweeps drive the other orientation's cost to zero.
-  // Deterministic: all choices come from a PRNG seeded by the puzzle text.
-  // Consumes workLeft (1 unit per DP). On success this.grid holds the
-  // solution.
-  private localSearch(seedText: string): boolean {
-    const { width, height } = this.puzzle;
-    const rand = makeRand(seedText);
-    const fixed = new Uint8Array(this.grid.length);
-    for (let i = 0; i < this.grid.length; i++) fixed[i] = this.grid[i] !== UNKNOWN ? 1 : 0;
-    const work = this.grid.slice();
-    const deltaScratch = new Float64Array(Math.max(width, height));
-    const placeScratch = new Int8Array(Math.max(width, height));
-    const press0 = new Float64Array(this.grid.length);
-    const press1 = new Float64Array(this.grid.length);
-    const cost0 = new Float64Array(Math.max(width, height));
-    const cost1 = new Float64Array(Math.max(width, height));
-
-    const initGrid = (): void => {
-      for (let r = 0; r < height; r++) {
-        samplePlacement(work, r * width, 1, width, this.rowProgs[r], placeScratch, rand);
-        for (let c = 0; c < width; c++) {
-          if (!fixed[r * width + c]) work[r * width + c] = placeScratch[c];
-        }
-        this.workLeft--;
-      }
-    };
-
-    // Total min-flip cost over all lines of one orientation.
-    const totalCost = (rows: boolean): number => {
-      let t = 0;
-      if (rows) {
-        for (let r = 0; r < height; r++) {
-          t += lineFlipCosts(work, r * width, 1, width, this.rowProgs[r], deltaScratch);
-          this.workLeft--;
-        }
-      } else {
-        for (let c = 0; c < width; c++) {
-          t += lineFlipCosts(work, c, width, height, this.colProgs[c], deltaScratch);
-          this.workLeft--;
-        }
-      }
-      return t;
-    };
-
-    // Pressures from columns, then re-place every row against them.
-    const rowSweep = (noise: number): void => {
-      for (let c = 0; c < width; c++) {
-        lineFlipCosts(work, c, width, height, this.colProgs[c], deltaScratch);
-        this.workLeft--;
-        for (let r = 0; r < height; r++) {
-          const idx = r * width + c;
-          const d = deltaScratch[r];
-          if (work[idx] === FILLED) {
-            press1[idx] = 0;
-            press0[idx] = d;
-          } else {
-            press0[idx] = 0;
-            press1[idx] = d;
-          }
-        }
-      }
-      for (let r = 0; r < height; r++) {
-        for (let c = 0; c < width; c++) {
-          const idx = r * width + c;
-          cost0[c] = press0[idx] + (noise > 0 ? rand() * noise : 0);
-          cost1[c] = press1[idx] + (noise > 0 ? rand() * noise : 0);
-        }
-        minCostPlacement(work, r * width, 1, width, this.rowProgs[r], fixed, cost0, cost1, placeScratch, rand);
-        this.workLeft--;
-        for (let c = 0; c < width; c++) work[r * width + c] = placeScratch[c];
-      }
-    };
-
-    // Pressures from rows, then re-place every column against them.
-    const colSweep = (noise: number): void => {
-      for (let r = 0; r < height; r++) {
-        lineFlipCosts(work, r * width, 1, width, this.rowProgs[r], deltaScratch);
-        this.workLeft--;
-        for (let c = 0; c < width; c++) {
-          const idx = r * width + c;
-          const d = deltaScratch[c];
-          if (work[idx] === FILLED) {
-            press1[idx] = 0;
-            press0[idx] = d;
-          } else {
-            press0[idx] = 0;
-            press1[idx] = d;
-          }
-        }
-      }
-      for (let c = 0; c < width; c++) {
-        for (let r = 0; r < height; r++) {
-          const idx = r * width + c;
-          cost0[r] = press0[idx] + (noise > 0 ? rand() * noise : 0);
-          cost1[r] = press1[idx] + (noise > 0 ? rand() * noise : 0);
-        }
-        minCostPlacement(work, c, width, height, this.colProgs[c], fixed, cost0, cost1, placeScratch, rand);
-        this.workLeft--;
-        for (let r = 0; r < height; r++) work[r * width + c] = placeScratch[r];
-      }
-    };
-
-    initGrid();
-    let best = totalCost(false);
-    if (best === 0) {
-      this.grid.set(work);
-      return true;
-    }
-    let noise = 0;
-    let staleCycles = 0;
-    while (this.workLeft > 0) {
-      rowSweep(noise);
-      let t = totalCost(false);
-      if (t === 0) {
-        this.grid.set(work);
-        return true;
-      }
-      colSweep(noise);
-      t = totalCost(true);
-      if (t === 0) {
-        this.grid.set(work);
-        return true;
-      }
-      if (t < best) {
-        best = t;
-        staleCycles = 0;
-        noise = 0;
-      } else if (++staleCycles >= 6) {
-        staleCycles = 0;
-        noise = noise === 0 ? 0.7 : noise * 1.6;
-        if (noise > 6) {
-          noise = 0;
-          initGrid();
-          best = totalCost(false);
-          if (best === 0) {
-            this.grid.set(work);
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  }
-
-  solve(seedText: string): boolean {
-    const rows = new Set<number>();
-    const cols = new Set<number>();
-    for (let r = 0; r < this.puzzle.height; r++) rows.add(r);
-    for (let c = 0; c < this.puzzle.width; c++) cols.add(c);
-    if (!this.propagate(rows, cols)) return false;
-    if (this.unknownCount() === 0) return true;
-    const propagated = this.grid.slice();
-    const savedRowP = this.rowPlacements.slice();
-    const savedColP = this.colPlacements.slice();
-    // Exact search first (root probing closure + DFS), keeping a small
-    // reserve for local search as a fallback on very loose puzzles.
-    // Restore the propagated grid between phases and on failure.
-    const total = this.workLeft;
-    const lsReserve = Math.floor(total * 0.15);
-    this.workLeft = total - lsReserve;
-    if (this.search(0)) return true;
-    const searchSpent = total - lsReserve - this.workLeft;
-    this.workLeft = total - searchSpent;
-    this.grid.set(propagated);
-    this.rowPlacements.set(savedRowP);
-    this.colPlacements.set(savedColP);
-    if (this.localSearch(seedText)) return true;
-    this.grid.set(propagated);
-    this.rowPlacements.set(savedRowP);
-    this.colPlacements.set(savedColP);
-    return false;
-  }
-
-  // Best-effort output grid: unknowns become empty cells.
-  toText(): string {
-    const { width, height } = this.puzzle;
-    const lines: string[] = [];
-    for (let r = 0; r < height; r++) {
-      let line = "";
-      for (let c = 0; c < width; c++) {
-        line += this.grid[r * width + c] === FILLED ? "#" : ".";
-      }
-      lines.push(line);
-    }
-    return lines.join("\n") + "\n";
+  isSolved() {
+    return this.unknown === 0;
   }
 }
 
-function main(): void {
-  let ids: string[] = [];
-  try {
-    ids = readdirSync(INPUT_DIR).sort();
-  } catch {
-    return;
-  }
-  // Solve smaller grids first (they are cheaper), each with a budget cap
-  // scaled by area. A per-puzzle floor (enough for a root probing closure
-  // attempt) is reserved for every later puzzle so early ones cannot
-  // starve them; unused budget rolls forward.
-  const puzzles: { id: string; puzzle: Puzzle; text: string }[] = [];
-  for (const id of ids) {
-    try {
-      const text = readFileSync(join(INPUT_DIR, id, "puzzle.txt"), "utf8");
-      puzzles.push({ id, puzzle: parsePuzzle(text), text });
-    } catch {
-      // Unreadable instance: nothing sensible to emit without dimensions.
+// ---------- probing ----------
+// For each unknown cell (most constrained first), try both values with
+// propagation on a clone. Contradiction on one side forces the other;
+// assignments common to both sides are also forced. Mutates `solver`.
+// Returns true if anything changed. `budget` is {left} probe calls.
+function probeRound(solver, budget, maxCells = Infinity) {
+  const { W, H } = solver;
+  const cells = [];
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) {
+      if (solver.grid[r * W + c] === 0) {
+        cells.push({ r, c, score: solver.rowCount[r] * solver.colCount[c] });
+      }
     }
   }
-  puzzles.sort((a, b) => a.puzzle.width * a.puzzle.height - b.puzzle.width * b.puzzle.height);
-  const floors = puzzles.map((p) => Math.max(20000, 28 * p.puzzle.width * p.puzzle.height));
-  let budgetLeft = TOTAL_WORK_BUDGET;
-  for (let pi = 0; pi < puzzles.length; pi++) {
-    const { id, puzzle, text } = puzzles[pi];
-    const area = puzzle.width * puzzle.height;
-    let reserve = 0;
-    for (let pj = pi + 1; pj < puzzles.length; pj++) reserve += floors[pj];
-    const cap = Math.max(floors[pi], Math.min(budgetLeft - reserve, Math.max(25000, 60 * area)));
-    lineCache.clear();
-    const solver = new Solver(puzzle, Math.max(cap, 2000));
-    solver.solve(text);
-    budgetLeft -= Math.max(cap, 2000) - solver.workLeft;
-    const outDir = join(OUTPUT_DIR, id);
+  cells.sort((a, b) => a.score - b.score || a.r - b.r || a.c - b.c);
+  let changed = false;
+  let tried = 0;
+  for (const { r, c } of cells) {
+    if (budget.left <= 0 || tried >= maxCells) break;
+    tried++;
+    if (solver.grid[r * W + c] !== 0) continue;
+    budget.left--;
+    const results = [];
+    let contradiction = -1;
+    for (const v of [1, 2]) {
+      const copy = solver.clone();
+      copy.setCell(r, c, v);
+      const dr = new Uint8Array(H);
+      const dc = new Uint8Array(W);
+      dr[r] = 1;
+      dc[c] = 1;
+      if (!copy.propagate(dr, dc)) {
+        contradiction = v;
+        break;
+      }
+      results.push(copy);
+    }
+    if (contradiction >= 0) {
+      solver.setCell(r, c, contradiction === 1 ? 2 : 1);
+      const dr = new Uint8Array(H);
+      const dc = new Uint8Array(W);
+      dr[r] = 1;
+      dc[c] = 1;
+      if (!solver.propagate(dr, dc)) return changed;
+      changed = true;
+    } else if (results.length === 2) {
+      const [a, b] = results;
+      const dr = new Uint8Array(H);
+      const dc = new Uint8Array(W);
+      let any = false;
+      for (let i = 0; i < W * H; i++) {
+        if (solver.grid[i] === 0 && a.grid[i] !== 0 && a.grid[i] === b.grid[i]) {
+          solver.grid[i] = a.grid[i];
+          solver.unknown--;
+          dr[(i / W) | 0] = 1;
+          dc[i % W] = 1;
+          any = true;
+        }
+      }
+      if (any) {
+        if (!solver.propagate(dr, dc)) return changed;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+// ---------- depth-first search ----------
+// Hybrid branching: when the most constrained line has few placements,
+// branch on whole placements; otherwise branch on the single most
+// ambiguous cell of that line (placement-count marginal closest to 1/2),
+// trying the more likely value first.
+function dfs(solver, budget, depth = 0) {
+  if (budget.left <= 0) return null;
+  budget.left--;
+  budget.used = (budget.used || 0) + 1;
+  if (DEBUG && budget.used % 2000 === 0) {
+    console.error(`  dfs nodes=${budget.used} depth=${depth} unknown=${solver.unknown}`);
+  }
+  if (solver.isSolved()) return solver;
+  const branch = solver.pickBranchLine();
+  if (!branch) return null;
+  const vals = solver.lineVals(branch.isRow, branch.idx);
+  const n = branch.isRow ? solver.W : solver.H;
+  if (branch.count <= 64) {
+    const auto = branch.isRow ? solver.rowAuto[branch.idx] : solver.colAuto[branch.idx];
+    const placements = enumeratePlacements(auto, vals, n, Math.min(branch.count, 512));
+    if (placements.length === 0) return null;
+    for (const p of placements) {
+      if (budget.left <= 0) return null;
+      const copy = solver.clone();
+      if (!copy.applyPlacement(branch.isRow, branch.idx, p)) continue;
+      const dr = new Uint8Array(copy.H);
+      const dc = new Uint8Array(copy.W);
+      if (branch.isRow) {
+        dr[branch.idx] = 1;
+        for (let c = 0; c < copy.W; c++) dc[c] = 1;
+      } else {
+        dc[branch.idx] = 1;
+        for (let r = 0; r < copy.H; r++) dr[r] = 1;
+      }
+      if (!copy.propagate(dr, dc)) continue;
+      const found = dfs(copy, budget, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+  // Cell branching.
+  const blocks = branch.isRow ? solver.rowBlocks[branch.idx] : solver.colBlocks[branch.idx];
+  lineCellProbs(blocks, vals, n, solver.lineBuf);
+  let bestPos = -1;
+  let bestDist = Infinity;
+  let bestProb = 0.5;
+  for (let i = 0; i < n; i++) {
+    if (vals[i] !== 0) continue;
+    const p = solver.lineBuf.prob[i];
+    const d = Math.abs(p - 0.5);
+    if (d < bestDist) { bestDist = d; bestPos = i; bestProb = p; }
+  }
+  if (bestPos < 0) return null;
+  const r = branch.isRow ? branch.idx : bestPos;
+  const c = branch.isRow ? bestPos : branch.idx;
+  const order = bestProb >= 0.5 ? [1, 2] : [2, 1];
+  for (const v of order) {
+    if (budget.left <= 0) return null;
+    const copy = solver.clone();
+    copy.setCell(r, c, v);
+    const dr = new Uint8Array(copy.H);
+    const dc = new Uint8Array(copy.W);
+    dr[r] = 1;
+    dc[c] = 1;
+    if (!copy.propagate(dr, dc)) continue;
+    const found = dfs(copy, budget, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+// ---------- block DP for one line ----------
+// A[i][j]: min cost for the first i cells placing the first j blocks, with
+// cell i-1 empty (or i==0), so the next cell may start a block.
+// B[i][j]: same prefix, but block j ends at cell i-1 (last cell filled).
+// costE[i] = cost of an empty cell i, costF[i] = cost of a filled cell i;
+// prefix sums of costF make a whole block's cost O(1). Fixed cells are
+// enforced by setting the forbidden choice's cost to INF before the DP.
+function lineForward(blocks, costE, costF, n) {
+  const k = blocks.length;
+  const INF = 1e18;
+  const preF = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) preF[i + 1] = preF[i] + costF[i];
+  const W1 = k + 1;
+  const A = new Float64Array((n + 1) * W1).fill(INF);
+  const B = new Float64Array((n + 1) * W1).fill(INF);
+  A[0] = 0;
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= k; j++) {
+      const a = A[i * W1 + j];
+      const b = B[i * W1 + j];
+      const ready = Math.min(a, b);
+      if (i < n && ready < INF) {
+        const v = ready + costE[i];
+        if (v < A[(i + 1) * W1 + j]) A[(i + 1) * W1 + j] = v;
+      }
+      if (j < k && a < INF) {
+        const L = blocks[j];
+        if (i + L <= n) {
+          const v = a + (preF[i + L] - preF[i]);
+          if (v < B[(i + L) * W1 + j + 1]) B[(i + L) * W1 + j + 1] = v;
+        }
+      }
+    }
+  }
+  return { A, B, preF, cost: Math.min(A[n * W1 + k], B[n * W1 + k]) };
+}
+
+function lineBackward(blocks, costE, costF, n) {
+  const k = blocks.length;
+  const INF = 1e18;
+  const preF = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) preF[i + 1] = preF[i] + costF[i];
+  const W1 = k + 1;
+  // GA[i][j]: min cost of cells i..n-1 placing blocks j..k-1, previous cell
+  // empty (or i==0). GB[i][j]: same, but the previous cell ended a block,
+  // so cell i must be empty.
+  const GA = new Float64Array((n + 1) * W1).fill(INF);
+  const GB = new Float64Array((n + 1) * W1).fill(INF);
+  GA[n * W1 + k] = 0;
+  GB[n * W1 + k] = 0;
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = 0; j <= k; j++) {
+      // GB: forced empty at i, then ready.
+      GB[i * W1 + j] = costE[i] + GA[(i + 1) * W1 + j];
+      let best = costE[i] + GA[(i + 1) * W1 + j];
+      if (j < k) {
+        const L = blocks[j];
+        if (i + L <= n) {
+          const v = preF[i + L] - preF[i] + GB[(i + L) * W1 + j + 1];
+          if (v < best) best = v;
+        }
+      }
+      GA[i * W1 + j] = best;
+    }
+  }
+  return { GA, GB };
+}
+
+// Costs of one line under the flip metric (0 if the cell already matches
+// cur01, 1 if it must flip), with fixed cells locked.
+function flipCosts(cur01, fixed, n) {
+  const INF = 1e18;
+  const costE = new Float64Array(n);
+  const costF = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    costE[i] = fixed[i] === 1 ? INF : cur01[i] === 1 ? 1 : 0;
+    costF[i] = fixed[i] === 2 ? INF : cur01[i] === 1 ? 0 : 1;
+  }
+  return { costE, costF };
+}
+
+function lineFlipCost(blocks, cur01, fixed, n) {
+  const { costE, costF } = flipCosts(cur01, fixed, n);
+  return lineForward(blocks, costE, costF, n).cost;
+}
+
+// Per-cell marginals under the flip metric: g1[i] = min flips of this line
+// over placements with cell i filled, g0[i] = same with cell i empty.
+function lineMarginals(blocks, cur01, fixed, n) {
+  const k = blocks.length;
+  const INF = 1e18;
+  const { costE, costF } = flipCosts(cur01, fixed, n);
+  const fwd = lineForward(blocks, costE, costF, n);
+  const bwd = lineBackward(blocks, costE, costF, n);
+  const { A, B, preF } = fwd;
+  const { GA, GB } = bwd;
+  const W1 = k + 1;
+  const g0 = new Float64Array(n).fill(INF);
+  const g1 = new Float64Array(n).fill(INF);
+  for (let p = 0; p < n; p++) {
+    let best0 = INF;
+    for (let j = 0; j <= k; j++) {
+      const ready = Math.min(A[p * W1 + j], B[p * W1 + j]);
+      const v = ready + costE[p] + GA[(p + 1) * W1 + j];
+      if (v < best0) best0 = v;
+    }
+    g0[p] = best0;
+  }
+  for (let j = 0; j < k; j++) {
+    const L = blocks[j];
+    for (let s = 0; s + L <= n; s++) {
+      const v = A[s * W1 + j] + (preF[s + L] - preF[s]) + GB[(s + L) * W1 + j + 1];
+      if (v >= INF) continue;
+      for (let p = s; p < s + L; p++) if (v < g1[p]) g1[p] = v;
+    }
+  }
+  return { g0, g1, cost: fwd.cost };
+}
+
+// Placement (values 1/2) minimizing sum of per-cell weights w1 (filled) /
+// w0 (empty), honoring fixed cells. Returns null if impossible.
+function weightedPlacement(blocks, w0, w1, fixed, n) {
+  const k = blocks.length;
+  const INF = 1e18;
+  const costE = new Float64Array(n);
+  const costF = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    costE[i] = fixed[i] === 1 ? INF : w0[i];
+    costF[i] = fixed[i] === 2 ? INF : w1[i];
+  }
+  const { A, B, preF, cost } = lineForward(blocks, costE, costF, n);
+  if (cost >= INF) return null;
+  const W1 = k + 1;
+  const placement = new Int8Array(n).fill(2);
+  // Walk back from the better end state.
+  let i = n;
+  let j = k;
+  let inB = B[n * W1 + k] < A[n * W1 + k];
+  while (i > 0) {
+    if (inB) {
+      const L = blocks[j - 1];
+      const s = i - L;
+      for (let p = s; p < i; p++) placement[p] = 1;
+      // predecessor is A[s][j-1]
+      i = s;
+      j = j - 1;
+      inB = false;
+    } else {
+      // cell i-1 empty; predecessor is A[i-1][j] or B[i-1][j]
+      placement[i - 1] = 2;
+      const fromB = B[(i - 1) * W1 + j] + costE[i - 1] === A[i * W1 + j] && B[(i - 1) * W1 + j] <= A[(i - 1) * W1 + j];
+      i = i - 1;
+      inB = fromB;
+    }
+  }
+  return placement;
+}
+
+// ---------- local search: iterated conditional modes ----------
+// Keeps every row satisfied at all times. Energy = sum over columns of the
+// min-flips distance to their clues. Each sweep computes per-cell column
+// marginals once, then re-places every row to minimize the summed marginal
+// weights. Stalls trigger random row perturbations; exhausting a restart
+// re-initializes from random targets. The symmetric variant (columns kept
+// satisfied, rows re-placed) alternates across restarts. Deterministic:
+// all randomness from a PRNG seeded by the puzzle text. Budget unit: one
+// line DP (marginal, placement, or cost evaluation).
+function localSearch(base, seedText, budget, info) {
+  const { W, H } = base;
+  const fixed = Int8Array.from(base.grid);
+  const rng = makeRng(hashText(seedText));
+  const cur = new Int8Array(W * H); // 1 filled, 0 empty
+  const line = new Int8Array(Math.max(W, H));
+  const fx = new Int8Array(Math.max(W, H));
+  const w0 = new Float64Array(Math.max(W, H));
+  const w1 = new Float64Array(Math.max(W, H));
+
+  const rowBlocks = base.rowBlocks;
+  const colBlocks = base.colBlocks;
+
+  function getRow(r) { for (let c = 0; c < W; c++) { line[c] = cur[r * W + c]; fx[c] = fixed[r * W + c]; } }
+  function getCol(c) { for (let r = 0; r < H; r++) { line[r] = cur[r * W + c]; fx[r] = fixed[r * W + c]; } }
+
+  // Place every row against a random target (rows satisfied by construction).
+  function initRows(randomTarget) {
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        fx[c] = fixed[r * W + c];
+        const t = randomTarget ? (rng() < 0.5 ? 1 : 0) : (fixed[r * W + c] === 1 ? 1 : 0);
+        w1[c] = t === 1 ? 0 : 1;
+        w0[c] = t === 1 ? 1 : 0;
+      }
+      const p = weightedPlacement(rowBlocks[r], w0.subarray(0, W), w1.subarray(0, W), fx.subarray(0, W), W);
+      if (!p) return false;
+      for (let c = 0; c < W; c++) cur[r * W + c] = p[c] === 1 ? 1 : 0;
+      budget.left--;
+    }
+    return true;
+  }
+  function initCols(randomTarget) {
+    for (let c = 0; c < W; c++) {
+      for (let r = 0; r < H; r++) {
+        fx[r] = fixed[r * W + c];
+        const t = randomTarget ? (rng() < 0.5 ? 1 : 0) : (fixed[r * W + c] === 1 ? 1 : 0);
+        w1[r] = t === 1 ? 0 : 1;
+        w0[r] = t === 1 ? 1 : 0;
+      }
+      const p = weightedPlacement(colBlocks[c], w0.subarray(0, H), w1.subarray(0, H), fx.subarray(0, H), H);
+      if (!p) return false;
+      for (let r = 0; r < H; r++) cur[r * W + c] = p[r] === 1 ? 1 : 0;
+      budget.left--;
+    }
+    return true;
+  }
+
+  function colEnergy() {
+    let total = 0;
+    for (let c = 0; c < W; c++) {
+      getCol(c);
+      total += lineFlipCost(colBlocks[c], line.subarray(0, H), fx.subarray(0, H), H);
+      budget.left--;
+    }
+    return total;
+  }
+  function rowEnergy() {
+    let total = 0;
+    for (let r = 0; r < H; r++) {
+      getRow(r);
+      total += lineFlipCost(rowBlocks[r], line.subarray(0, W), fx.subarray(0, W), W);
+      budget.left--;
+    }
+    return total;
+  }
+
+  // One ICM sweep keeping rows satisfied: marginals from columns, re-place rows.
+  function sweepRows() {
+    const mg0 = new Float64Array(W * H);
+    const mg1 = new Float64Array(W * H);
+    for (let c = 0; c < W; c++) {
+      getCol(c);
+      const m = lineMarginals(colBlocks[c], line.subarray(0, H), fx.subarray(0, H), H);
+      budget.left -= 2;
+      for (let r = 0; r < H; r++) { mg0[r * W + c] = m.g0[r]; mg1[r * W + c] = m.g1[r]; }
+    }
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        fx[c] = fixed[r * W + c];
+        w0[c] = mg0[r * W + c];
+        w1[c] = mg1[r * W + c];
+      }
+      const p = weightedPlacement(rowBlocks[r], w0.subarray(0, W), w1.subarray(0, W), fx.subarray(0, W), W);
+      budget.left--;
+      if (p) for (let c = 0; c < W; c++) cur[r * W + c] = p[c] === 1 ? 1 : 0;
+    }
+  }
+  // Symmetric sweep keeping columns satisfied.
+  function sweepCols() {
+    const mg0 = new Float64Array(W * H);
+    const mg1 = new Float64Array(W * H);
+    for (let r = 0; r < H; r++) {
+      getRow(r);
+      const m = lineMarginals(rowBlocks[r], line.subarray(0, W), fx.subarray(0, W), W);
+      budget.left -= 2;
+      for (let c = 0; c < W; c++) { mg0[r * W + c] = m.g0[c]; mg1[r * W + c] = m.g1[c]; }
+    }
+    for (let c = 0; c < W; c++) {
+      for (let r = 0; r < H; r++) {
+        fx[r] = fixed[r * W + c];
+        w0[r] = mg0[r * W + c];
+        w1[r] = mg1[r * W + c];
+      }
+      const p = weightedPlacement(colBlocks[c], w0.subarray(0, H), w1.subarray(0, H), fx.subarray(0, H), H);
+      budget.left--;
+      if (p) for (let r = 0; r < H; r++) cur[r * W + c] = p[r] === 1 ? 1 : 0;
+    }
+  }
+
+  function perturbRows(frac) {
+    for (let r = 0; r < H; r++) {
+      if (rng() >= frac) continue;
+      for (let c = 0; c < W; c++) {
+        fx[c] = fixed[r * W + c];
+        const t = rng() < 0.5 ? 1 : 0;
+        w1[c] = t === 1 ? 0 : 1;
+        w0[c] = t === 1 ? 1 : 0;
+      }
+      const p = weightedPlacement(rowBlocks[r], w0.subarray(0, W), w1.subarray(0, W), fx.subarray(0, W), W);
+      budget.left--;
+      if (p) for (let c = 0; c < W; c++) cur[r * W + c] = p[c] === 1 ? 1 : 0;
+    }
+  }
+  function perturbCols(frac) {
+    for (let c = 0; c < W; c++) {
+      if (rng() >= frac) continue;
+      for (let r = 0; r < H; r++) {
+        fx[r] = fixed[r * W + c];
+        const t = rng() < 0.5 ? 1 : 0;
+        w1[r] = t === 1 ? 0 : 1;
+        w0[r] = t === 1 ? 1 : 0;
+      }
+      const p = weightedPlacement(colBlocks[c], w0.subarray(0, H), w1.subarray(0, H), fx.subarray(0, H), H);
+      budget.left--;
+      if (p) for (let r = 0; r < H; r++) cur[r * W + c] = p[r] === 1 ? 1 : 0;
+    }
+  }
+
+  let bestGrid = null;
+  let bestEnergy = Infinity;
+  for (let restart = 0; restart < 200 && budget.left > 0; restart++) {
+    const rowsMode = restart % 2 === 0;
+    const ok = rowsMode ? initRows(restart > 0) : initCols(restart > 0);
+    if (!ok) return null;
+    let energy = rowsMode ? colEnergy() : rowEnergy();
+    let stall = 0;
+    let localBest = energy;
+    const snapshot = Int8Array.from(cur);
+    while (energy > 0 && budget.left > 0 && stall < 60) {
+      if (rowsMode) sweepRows(); else sweepCols();
+      energy = rowsMode ? colEnergy() : rowEnergy();
+      if (energy < localBest) {
+        localBest = energy;
+        snapshot.set(cur);
+        stall = 0;
+      } else {
+        stall++;
+        if (stall % 12 === 0) {
+          // Restore the best seen in this restart, then perturb it.
+          cur.set(snapshot);
+          const frac = 0.08 + 0.04 * ((stall / 12) % 5);
+          if (rowsMode) perturbRows(frac); else perturbCols(frac);
+          energy = rowsMode ? colEnergy() : rowEnergy();
+          if (energy < localBest) { localBest = energy; snapshot.set(cur); }
+        }
+      }
+      if (DEBUG && restart === 0 && stall % 20 === 0) log(`  ls restart ${restart} energy=${energy} budgetLeft=${budget.left}`);
+    }
+    if (localBest < bestEnergy) {
+      bestEnergy = localBest;
+      bestGrid = Int8Array.from(snapshot);
+    }
+    log(`  ls restart ${restart} (${rowsMode ? "rows" : "cols"}) bestEnergy=${localBest} budgetLeft=${budget.left}`);
+    if (bestEnergy === 0) break;
+  }
+  if (info) {
+    info.bestGrid = bestGrid;
+    info.bestEnergy = bestEnergy;
+  }
+  if (bestEnergy !== 0 || !bestGrid) return null;
+  const out = new Int8Array(W * H);
+  for (let i = 0; i < W * H; i++) out[i] = bestGrid[i] === 1 ? 1 : 2;
+  return out;
+}
+
+// ---------- local search fallback (cell flips, kept for reference) ----------
+function localSearchCellFlip(base, seedText, budget) {
+  const { W, H } = base;
+  const fixed = Int8Array.from(base.grid); // 0 free, 1 filled, 2 empty
+  const rng = makeRng(hashText(seedText));
+  const cur = new Int8Array(W * H); // 1 filled, 0 empty
+
+  const rowLine = new Int8Array(W);
+  const colLine = new Int8Array(H);
+  const fixedLine = new Int8Array(Math.max(W, H));
+
+  function rowCost(r) {
+    for (let c = 0; c < W; c++) { rowLine[c] = cur[r * W + c]; fixedLine[c] = fixed[r * W + c]; }
+    const res = bestPlacement(base.rowAuto[r], rowLine, fixedLine.subarray(0, W), W);
+    return res ? res.cost : 1e9;
+  }
+  function colCost(c) {
+    for (let r = 0; r < H; r++) { colLine[r] = cur[r * W + c]; fixedLine[r] = fixed[r * W + c]; }
+    const res = bestPlacement(base.colAuto[c], colLine, fixedLine.subarray(0, H), H);
+    return res ? res.cost : 1e9;
+  }
+
+  for (let attempt = 0; attempt < 40 && budget.left > 0; attempt++) {
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        fixedLine[c] = fixed[r * W + c];
+        rowLine[c] = fixed[r * W + c] === 1 ? 1 : 0;
+      }
+      const res = bestPlacement(base.rowAuto[r], rowLine, fixedLine.subarray(0, W), W);
+      if (!res) return null;
+      for (let c = 0; c < W; c++) cur[r * W + c] = res.placement[c] === 1 ? 1 : 0;
+    }
+    if (attempt > 0) {
+      const frac = 0.15 + 0.05 * (attempt % 5);
+      for (let r = 0; r < H; r++) {
+        if (rng() >= frac) continue;
+        for (let c = 0; c < W; c++) {
+          fixedLine[c] = fixed[r * W + c];
+          rowLine[c] = rng() < 0.5 ? 1 : 0;
+        }
+        const res = bestPlacement(base.rowAuto[r], rowLine, fixedLine.subarray(0, W), W);
+        if (res) for (let c = 0; c < W; c++) cur[r * W + c] = res.placement[c] === 1 ? 1 : 0;
+      }
+    }
+
+    const rCost = new Float64Array(H);
+    const cCost = new Float64Array(W);
+    let total = 0;
+    for (let r = 0; r < H; r++) { rCost[r] = rowCost(r); total += rCost[r]; }
+    for (let c = 0; c < W; c++) { cCost[c] = colCost(c); total += cCost[c]; }
+
+    let stall = 0;
+    while (total > 0 && budget.left > 0 && stall < 400) {
+      budget.left--;
+      const cand = new Map();
+      for (let r = 0; r < H; r++) {
+        if (rCost[r] === 0) continue;
+        for (let c = 0; c < W; c++) { rowLine[c] = cur[r * W + c]; fixedLine[c] = fixed[r * W + c]; }
+        const res = bestPlacement(base.rowAuto[r], rowLine, fixedLine.subarray(0, W), W);
+        if (!res) continue;
+        for (let c = 0; c < W; c++) {
+          if (fixed[r * W + c] === 0 && (res.placement[c] === 1 ? 1 : 0) !== cur[r * W + c]) {
+            cand.set(r * W + c, true);
+          }
+        }
+      }
+      for (let c = 0; c < W; c++) {
+        if (cCost[c] === 0) continue;
+        for (let r = 0; r < H; r++) { colLine[r] = cur[r * W + c]; fixedLine[r] = fixed[r * W + c]; }
+        const res = bestPlacement(base.colAuto[c], colLine, fixedLine.subarray(0, H), H);
+        if (!res) continue;
+        for (let r = 0; r < H; r++) {
+          if (fixed[r * W + c] === 0 && (res.placement[r] === 1 ? 1 : 0) !== cur[r * W + c]) {
+            cand.set(r * W + c, true);
+          }
+        }
+      }
+      if (cand.size === 0) break;
+      let bestDelta = Infinity;
+      let bestIdx = -1;
+      const candArr = [...cand.keys()];
+      for (const idx of candArr) {
+        const r = (idx / W) | 0;
+        const c = idx % W;
+        cur[idx] ^= 1;
+        const delta = rowCost(r) + colCost(c) - rCost[r] - cCost[c];
+        cur[idx] ^= 1;
+        if (delta < bestDelta || (delta === bestDelta && idx < bestIdx)) {
+          bestDelta = delta;
+          bestIdx = idx;
+        }
+      }
+      if (bestIdx < 0) break;
+      let flipIdx = bestIdx;
+      if (bestDelta >= 0) {
+        flipIdx = candArr[(rng() * candArr.length) | 0];
+        stall++;
+      } else {
+        stall = 0;
+      }
+      const fr = (flipIdx / W) | 0;
+      const fc = flipIdx % W;
+      cur[flipIdx] ^= 1;
+      const nr = rowCost(fr);
+      const nc = colCost(fc);
+      total += nr + nc - rCost[fr] - cCost[fc];
+      rCost[fr] = nr;
+      cCost[fc] = nc;
+    }
+    if (total === 0) {
+      const out = new Int8Array(W * H);
+      for (let i = 0; i < W * H; i++) out[i] = cur[i] === 1 ? 1 : 2;
+      return out;
+    }
+  }
+  return null;
+}
+
+// ---------- WalkSAT-style local search ----------
+// Energy = sum over all lines of the min-flips distance to their clues.
+// Each step picks a violated line, looks at the cells where its best
+// placement disagrees with the grid, and flips the one whose exact delta
+// (row + column cost change) is smallest, with occasional random choices
+// to escape plateaus. Restarts re-place rows against random targets.
+// Deterministic: PRNG seeded by the puzzle text. Budget unit: one line DP.
+function walkSat(base, seedText, budget, startGrid, info) {
+  const { W, H } = base;
+  const fixed = Int8Array.from(base.grid);
+  const rng = makeRng(hashText(seedText) ^ 0x9e3779b9);
+  const cur = new Int8Array(W * H); // 1 filled, 0 empty
+  const line = new Int8Array(Math.max(W, H));
+  const fx = new Int8Array(Math.max(W, H));
+  const w0 = new Float64Array(Math.max(W, H));
+  const w1 = new Float64Array(Math.max(W, H));
+  const rowBlocks = base.rowBlocks;
+  const colBlocks = base.colBlocks;
+
+  function getRow(r) { for (let c = 0; c < W; c++) { line[c] = cur[r * W + c]; fx[c] = fixed[r * W + c]; } }
+  function getCol(c) { for (let r = 0; r < H; r++) { line[r] = cur[r * W + c]; fx[r] = fixed[r * W + c]; } }
+  function rowCostOf(r) {
+    getRow(r);
+    budget.left--;
+    return lineFlipCost(rowBlocks[r], line.subarray(0, W), fx.subarray(0, W), W);
+  }
+  function colCostOf(c) {
+    getCol(c);
+    budget.left--;
+    return lineFlipCost(colBlocks[c], line.subarray(0, H), fx.subarray(0, H), H);
+  }
+  function placeRow(r, randomTarget) {
+    for (let c = 0; c < W; c++) {
+      fx[c] = fixed[r * W + c];
+      const t = randomTarget ? (rng() < 0.5 ? 1 : 0) : (fixed[r * W + c] === 1 ? 1 : 0);
+      w1[c] = t === 1 ? 0 : 1;
+      w0[c] = t === 1 ? 1 : 0;
+    }
+    const p = weightedPlacement(rowBlocks[r], w0.subarray(0, W), w1.subarray(0, W), fx.subarray(0, W), W);
+    budget.left--;
+    if (p) for (let c = 0; c < W; c++) cur[r * W + c] = p[c] === 1 ? 1 : 0;
+    return !!p;
+  }
+
+  const rCost = new Float64Array(H);
+  const cCost = new Float64Array(W);
+  let total = 0;
+  function recomputeAll() {
+    total = 0;
+    for (let r = 0; r < H; r++) { rCost[r] = rowCostOf(r); total += rCost[r]; }
+    for (let c = 0; c < W; c++) { cCost[c] = colCostOf(c); total += cCost[c]; }
+  }
+
+  let bestGrid = null;
+  let bestTotal = Infinity;
+  let restart = 0;
+  while (budget.left > 0) {
+    // Initialize: from the ICM best grid on the first restart if given,
+    // else satisfy all rows against a (possibly random) target.
+    if (restart === 0 && startGrid) {
+      cur.set(startGrid);
+    } else {
+      for (let r = 0; r < H; r++) if (!placeRow(r, restart > 0)) return null;
+    }
+    recomputeAll();
+    if (total < bestTotal) { bestTotal = total; bestGrid = Int8Array.from(cur); }
+    let sinceBest = 0;
+    let steps = 0;
+    while (total > 0 && budget.left > 0 && sinceBest < 5000) {
+      steps++;
+      sinceBest++;
+      // Collect violated lines.
+      const badRows = [];
+      const badCols = [];
+      for (let r = 0; r < H; r++) if (rCost[r] > 0) badRows.push(r);
+      for (let c = 0; c < W; c++) if (cCost[c] > 0) badCols.push(c);
+      if (badRows.length + badCols.length === 0) break;
+      const pickRow = badCols.length === 0 || (badRows.length > 0 && rng() < 0.5);
+      const cand = [];
+      if (pickRow) {
+        const r = badRows[(rng() * badRows.length) | 0];
+        getRow(r);
+        for (let c = 0; c < W; c++) { w1[c] = line[c] === 1 ? 0 : 1; w0[c] = line[c] === 1 ? 1 : 0; }
+        const p = weightedPlacement(rowBlocks[r], w0.subarray(0, W), w1.subarray(0, W), fx.subarray(0, W), W);
+        budget.left--;
+        if (p) {
+          for (let c = 0; c < W; c++) {
+            if (fixed[r * W + c] === 0 && (p[c] === 1 ? 1 : 0) !== cur[r * W + c]) cand.push(r * W + c);
+          }
+        }
+      } else {
+        const c = badCols[(rng() * badCols.length) | 0];
+        getCol(c);
+        for (let r = 0; r < H; r++) { w1[r] = line[r] === 1 ? 0 : 1; w0[r] = line[r] === 1 ? 1 : 0; }
+        const p = weightedPlacement(colBlocks[c], w0.subarray(0, H), w1.subarray(0, H), fx.subarray(0, H), H);
+        budget.left--;
+        if (p) {
+          for (let r = 0; r < H; r++) {
+            if (fixed[r * W + c] === 0 && (p[r] === 1 ? 1 : 0) !== cur[r * W + c]) cand.push(r * W + c);
+          }
+        }
+      }
+      if (cand.length === 0) continue;
+      // Evaluate exact deltas.
+      let bestDelta = Infinity;
+      let bestIdxs = [];
+      for (const idx of cand) {
+        const r = (idx / W) | 0;
+        const c = idx % W;
+        cur[idx] ^= 1;
+        const delta = rowCostOf(r) + colCostOf(c) - rCost[r] - cCost[c];
+        cur[idx] ^= 1;
+        if (delta < bestDelta) { bestDelta = delta; bestIdxs = [idx]; }
+        else if (delta === bestDelta) bestIdxs.push(idx);
+      }
+      let flipIdx;
+      if (bestDelta >= 0 && rng() < 0.4) {
+        flipIdx = cand[(rng() * cand.length) | 0];
+      } else {
+        flipIdx = bestIdxs[(rng() * bestIdxs.length) | 0];
+      }
+      const fr = (flipIdx / W) | 0;
+      const fc = flipIdx % W;
+      cur[flipIdx] ^= 1;
+      const nr = rowCostOf(fr);
+      const nc = colCostOf(fc);
+      total += nr + nc - rCost[fr] - cCost[fc];
+      rCost[fr] = nr;
+      cCost[fc] = nc;
+      if (total < bestTotal) {
+        bestTotal = total;
+        bestGrid = Int8Array.from(cur);
+        sinceBest = 0;
+      }
+      if (DEBUG && steps % 2000 === 0) log(`  walksat restart ${restart} steps=${steps} total=${total} best=${bestTotal} budgetLeft=${budget.left}`);
+    }
+    log(`  walksat restart ${restart} done: best=${bestTotal} budgetLeft=${budget.left}`);
+    if (bestTotal === 0) break;
+    restart++;
+    if (restart > 60) break;
+  }
+  if (info) {
+    info.bestGrid = bestGrid;
+    info.bestEnergy = bestTotal;
+  }
+  if (bestTotal !== 0 || !bestGrid) return null;
+  const out = new Int8Array(W * H);
+  for (let i = 0; i < W * H; i++) out[i] = bestGrid[i] === 1 ? 1 : 2;
+  return out;
+}
+
+// ---------- LNS exact repair ----------
+// Take a near-solution grid from local search, free the K rows that look
+// most wrong (their cells disagree most with the columns' best placements),
+// fix every other cell to the near-solution, and solve the remaining
+// subproblem exactly with DFS. If the fixed rows happen to be correct, the
+// subproblem yields a full solution. Tries several subset sizes.
+function lnsRepair(base, startGrid, seedText, budget) {
+  const { W, H } = base;
+  if (!startGrid) return null;
+  const rng = makeRng(hashText(seedText) ^ 0x51ab3);
+  const line = new Int8Array(Math.max(W, H));
+  const fx = new Int8Array(Math.max(W, H));
+  const w0 = new Float64Array(Math.max(W, H));
+  const w1 = new Float64Array(Math.max(W, H));
+  // Row wrongness: disagreements with each column's best placement.
+  const rowScore = new Float64Array(H);
+  for (let c = 0; c < W; c++) {
+    for (let r = 0; r < H; r++) {
+      line[r] = startGrid[r * W + c];
+      fx[r] = base.grid[r * W + c];
+      w1[r] = line[r] === 1 ? 0 : 1;
+      w0[r] = line[r] === 1 ? 1 : 0;
+    }
+    const p = weightedPlacement(base.colBlocks[c], w0.subarray(0, H), w1.subarray(0, H), fx.subarray(0, H), H);
+    if (!p) continue;
+    for (let r = 0; r < H; r++) {
+      if ((p[r] === 1 ? 1 : 0) !== startGrid[r * W + c]) rowScore[r]++;
+    }
+  }
+  const order = [...Array(H).keys()].sort((a, b) => rowScore[b] - rowScore[a] || a - b);
+  const sizes = [16, 24, 32, 40, 48, 56];
+  for (const K of sizes) {
+    if (budget.left <= 0) break;
+    if (K >= H) continue;
+    // Free the top-K rows, with a little randomization among near-top rows.
+    const pool = order.slice(0, Math.min(H, K + 8));
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = (rng() * (i + 1)) | 0;
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    const freeRows = new Set(pool.slice(0, K));
+    const sub = base.clone();
+    for (let r = 0; r < H; r++) {
+      if (freeRows.has(r)) continue;
+      for (let c = 0; c < W; c++) {
+        sub.setCell(r, c, startGrid[r * W + c] === 1 ? 1 : 2);
+      }
+    }
+    if (!sub.propagate()) {
+      log(`  lns K=${K}: contradiction after fixing`);
+      continue;
+    }
+    log(`  lns K=${K}: unknown=${sub.unknown} after propagate`);
+    const nodeBudget = { left: Math.min(budget.left, 800), used: 0 };
+    const found = dfs(sub, nodeBudget);
+    budget.left -= nodeBudget.used;
+    log(`  lns K=${K}: nodesUsed=${nodeBudget.used} found=${!!found} budgetLeft=${budget.left}`);
+    if (found) return found.grid;
+  }
+  return null;
+}
+
+// ---------- top-level solve ----------
+function solvePuzzle(text, work) {
+  const puzzle = parsePuzzle(text);
+  const solver = new Solver(puzzle);
+  const t0 = DEBUG ? performance.now() : 0;
+  if (!solver.propagate()) {
+    log("contradiction at root");
+    return { grid: completeGrid(solver), solved: false, puzzle };
+  }
+  log(`after propagate: unknown=${solver.unknown}/${puzzle.W * puzzle.H}`);
+  if (DEBUG) {
+    const counts = [...solver.rowCount, ...solver.colCount].sort((a, b) => a - b);
+    log(`line placement counts: min=${counts[0]} p25=${counts[(counts.length / 4) | 0]} median=${counts[(counts.length / 2) | 0]}`);
+  }
+  if (solver.isSolved()) return { grid: solver.grid, solved: true, puzzle };
+
+  if (process.argv.includes("--probe-only")) {
+    const pb = { left: 1000000 };
+    for (let round = 0; round < 30 && !solver.isSolved(); round++) {
+      const before = solver.unknown;
+      probeRound(solver, pb);
+      log(`probe round ${round}: unknown=${solver.unknown} probesLeft=${pb.left} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
+      if (solver.unknown === before) break;
+    }
+    return { grid: completeGrid(solver), solved: solver.isSolved(), puzzle };
+  }
+  const lsOnly = process.argv.includes("--ls-only") || process.argv.includes("--walk-only");
+  const dfsOnly = process.argv.includes("--dfs-only");
+  if (!lsOnly) {
+    if (!dfsOnly) {
+      // Probing rounds, stopped early when a round barely helps (the big
+      // puzzles gain almost nothing from single-cell probing at the root).
+      const probeBudget = { left: work.probes };
+      for (let round = 0; round < 8 && !solver.isSolved(); round++) {
+        const before = solver.unknown;
+        probeRound(solver, probeBudget, before > 1000 ? 800 : Infinity);
+        const gained = before - solver.unknown;
+        log(`probe round ${round}: unknown=${solver.unknown} probesLeft=${probeBudget.left} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
+        const triedApprox = before > 1000 ? Math.min(before, 800) : before;
+        if (gained < Math.max(4, triedApprox * 0.02)) break;
+      }
+      if (solver.isSolved()) return { grid: solver.grid, solved: true, puzzle };
+    }
+
+    const dfsBudget = { left: work.nodes, used: 0 };
+    const found = dfs(solver.clone(), dfsBudget);
+    log(`dfs done: nodesUsed=${dfsBudget.used} nodesLeft=${dfsBudget.left} found=${!!found} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
+    if (found) return { grid: found.grid, solved: true, puzzle };
+    if (dfsOnly) return { grid: completeGrid(solver), solved: false, puzzle };
+  }
+
+  const lsInfo = {};
+  if (!process.argv.includes("--walk-only")) {
+    const lsBudget = { left: work.flips };
+    const ls = localSearch(solver, text, lsBudget, lsInfo);
+    log(`local search: flipsLeft=${lsBudget.left} found=${!!ls} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
+    if (ls) return { grid: ls, solved: true, puzzle };
+  }
+
+  const walkBudget = { left: work.walk };
+  const walkInfo = {};
+  const ws = walkSat(solver, text, walkBudget, lsInfo.bestGrid || null, walkInfo);
+  log(`walksat: budgetLeft=${walkBudget.left} found=${!!ws} bestEnergy=${walkInfo.bestEnergy} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
+  if (ws) return { grid: ws, solved: true, puzzle };
+
+  const lnsBudget = { left: work.lns };
+  const lns = lnsRepair(solver, walkInfo.bestGrid || lsInfo.bestGrid || null, text, lnsBudget);
+  log(`lns: budgetLeft=${lnsBudget.left} found=${!!lns} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
+  if (lns) return { grid: lns, solved: true, puzzle };
+
+  return { grid: completeGrid(solver), solved: false, puzzle };
+}
+
+// Best-effort completion: fill each row with a placement consistent with
+// known cells; leftover unknowns become empty. Always format-valid.
+function completeGrid(solver) {
+  const { W, H } = solver;
+  const out = Int8Array.from(solver.grid);
+  const vals = new Int8Array(W);
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) vals[c] = out[r * W + c];
+    const placements = enumeratePlacements(solver.rowAuto[r], vals, W, 1);
+    if (placements.length > 0) {
+      for (let c = 0; c < W; c++) out[r * W + c] = placements[0][c];
+    }
+  }
+  for (let i = 0; i < W * H; i++) if (out[i] === 0) out[i] = 2;
+  return out;
+}
+
+function verify(grid, puzzle) {
+  const { W, H, rows, cols } = puzzle;
+  const runsOf = (line) => {
+    const runs = [];
+    let run = 0;
+    for (const v of line) {
+      if (v === 1) run++;
+      else if (run > 0) { runs.push(run); run = 0; }
+    }
+    if (run > 0) runs.push(run);
+    return runs;
+  };
+  const eq = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  for (let r = 0; r < H; r++) {
+    const line = [];
+    for (let c = 0; c < W; c++) line.push(grid[r * W + c]);
+    if (!eq(runsOf(line), rows[r])) return false;
+  }
+  for (let c = 0; c < W; c++) {
+    const line = [];
+    for (let r = 0; r < H; r++) line.push(grid[r * W + c]);
+    if (!eq(runsOf(line), cols[c])) return false;
+  }
+  return true;
+}
+
+// ---------- main ----------
+function main() {
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  const ids = readdirSync(inputDir)
+    .filter((d) => {
+      try { return statSync(join(inputDir, d)).isDirectory(); } catch { return false; }
+    })
+    .sort();
+  const puzzles = ids.map((id) => {
+    const text = readFileSync(join(inputDir, id, "puzzle.txt"), "utf8");
+    const head = text.split("\n")[0].trim().split(/\s+/).map(Number);
+    return { id, text, area: head[0] * head[1] };
+  });
+  for (const p of puzzles) {
+    const t0 = DEBUG ? performance.now() : 0;
+    const work = p.area <= 1600
+      ? { probes: 20000, nodes: 200000, flips: 60000, walk: 60000, lns: 0 }
+      : p.area <= 3000
+        ? { probes: 30000, nodes: 200000, flips: 150000, walk: 150000, lns: 1600 }
+        : { probes: 8000, nodes: 300, flips: 100000, walk: 120000, lns: 1600 };
+    const { grid, solved, puzzle } = solvePuzzle(p.text, work);
+    const ok = verify(grid, puzzle);
+    log(`${p.id} ${puzzle.W}x${puzzle.H} solved=${solved} verified=${ok} ${DEBUG ? (performance.now() - t0).toFixed(0) + "ms" : ""}`);
+    const outDir = join(outputDir, p.id);
     mkdirSync(outDir, { recursive: true, mode: 0o755 });
-    writeFileSync(join(outDir, "solution.txt"), solver.toText(), { mode: 0o644 });
+    const lines = [];
+    for (let r = 0; r < puzzle.H; r++) {
+      let line = "";
+      for (let c = 0; c < puzzle.W; c++) line += grid[r * puzzle.W + c] === 1 ? "#" : ".";
+      lines.push(line);
+    }
+    const outFile = join(outDir, "solution.txt");
+    writeFileSync(outFile, lines.join("\n") + "\n", { mode: 0o644 });
+    try { chmodSync(outFile, 0o644); } catch {}
   }
 }
 
