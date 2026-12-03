@@ -33,7 +33,7 @@ const FILLED = 1;
 // Work budget, counted in line solves, shared over the whole set. Calibrated
 // so the practice set finishes well inside the 60 s wall on this machine;
 // the grader's sandbox is slower, so keep a wide margin.
-const TOTAL_WORK_BUDGET = 300000;
+const TOTAL_WORK_BUDGET = 700000;
 
 interface Puzzle {
   width: number;
@@ -72,6 +72,7 @@ function parsePuzzle(text: string): Puzzle {
 // with the line end).
 
 interface LineProgram {
+  clueKey: string; // clue as text, used in the line-result cache key
   states: number; // number of valid states
   trans0: Int32Array; // next state on empty cell, -1 = impossible
   trans1: Int32Array; // next state on filled cell, -1 = impossible
@@ -90,6 +91,7 @@ function buildLineProgram(clue: number[]): LineProgram {
       accept: new Uint8Array([1]),
       start: 0,
       emptyClue: true,
+      clueKey: "",
     };
   }
   // Enumerate valid states: (j, 0) for j in 0..k, and (j, r) for 1<=r<=B[j].
@@ -121,10 +123,12 @@ function buildLineProgram(clue: number[]): LineProgram {
     if (j < k && r < clue[j]) trans1[s] = add(j, r + 1);
     if ((j === k && r === 0) || (j === k - 1 && r === clue[j])) accept[s] = 1;
   }
-  return { states, trans0, trans1, accept, start: add(0, 0), emptyClue: false };
+  return { states, trans0, trans1, accept, start: add(0, 0), emptyClue: false, clueKey: clue.join(" ") };
 }
 
-const PLACEMENT_CAP = 1000000;
+// Placement counts are effectively uncapped (max ~2^70 for our line lengths,
+// far below 1e300) so heuristic ordering sees real differences between lines.
+const PLACEMENT_CAP = 1e300;
 
 // Scratch buffers reused by every line solve (single-threaded, and solveLine
 // never calls itself, so sharing is safe). Sized for lines up to 256 cells
@@ -141,7 +145,7 @@ interface LineResult {
 }
 
 // Solve one line in place: cells are grid[start + i*step] for i in 0..n-1.
-function solveLine(
+function solveLineUncached(
   grid: Int8Array,
   start: number,
   step: number,
@@ -236,6 +240,33 @@ function solveLine(
     if (mask === 0) return { contradiction: true, feasible, placements: 0 };
   }
   return { contradiction: false, feasible, placements };
+}
+
+// Line-result cache: probing and backtracking re-solve the same line states
+// many times. Keyed by clue + cell pattern; cleared per puzzle and whenever
+// it grows past a bound (results are identical with or without the cache).
+const lineCache = new Map<string, { contradiction: boolean; placements: number; feas: Uint8Array }>();
+const LINE_CACHE_MAX = 500000;
+
+function solveLine(
+  grid: Int8Array,
+  start: number,
+  step: number,
+  n: number,
+  prog: LineProgram,
+  feasible: Uint8Array,
+): LineResult {
+  let key = prog.clueKey + "|";
+  for (let i = 0; i < n; i++) key += grid[start + i * step] + ",";
+  const hit = lineCache.get(key);
+  if (hit) {
+    feasible.set(hit.feas.subarray(0, n));
+    return { contradiction: hit.contradiction, feasible, placements: hit.placements };
+  }
+  const res = solveLineUncached(grid, start, step, n, prog, feasible);
+  if (lineCache.size >= LINE_CACHE_MAX) lineCache.clear();
+  lineCache.set(key, { contradiction: res.contradiction, placements: res.placements, feas: feasible.slice(0, n) });
+  return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -659,7 +690,7 @@ class Solver {
       const c = idx % width;
       const rp = this.rowPlacements[r] < 0 ? PLACEMENT_CAP : this.rowPlacements[r];
       const cp = this.colPlacements[c] < 0 ? PLACEMENT_CAP : this.colPlacements[c];
-      const score = Math.min(rp, cp) * 1000000 + Math.max(rp, cp);
+      const score = Math.log(Math.min(rp, cp) + 1) * 100 + Math.log(Math.max(rp, cp) + 1);
       if (score < bestScore) {
         bestScore = score;
         best = idx;
@@ -686,8 +717,10 @@ class Solver {
   private search(depth: number): boolean {
     if (this.unknownCount() === 0) return true;
     if (this.workLeft <= 0) return false;
-    // Probe at every node: shallow nodes get a large cap, deeper ones less.
-    const cap = Math.max(500, 16000 >> depth);
+    // Probe at every node. At the root, run probing to (near) closure: it is
+    // by far the strongest inference on loose puzzles. Deeper nodes get a
+    // shrinking cap so the search itself keeps most of the budget.
+    const cap = depth === 0 ? Math.floor(this.workLeft * 0.9) : Math.max(500, 16000 >> depth);
     if (!this.probe(0, cap)) return false;
     if (this.unknownCount() === 0) return true;
     if (this.workLeft <= 0) return false;
@@ -869,23 +902,26 @@ class Solver {
     for (let c = 0; c < this.puzzle.width; c++) cols.add(c);
     if (!this.propagate(rows, cols)) return false;
     if (this.unknownCount() === 0) return true;
-    // Local search first (strong on loose puzzles), keeping a reserve for
-    // the exact search. Restore the propagated grid if it fails.
     const propagated = this.grid.slice();
     const savedRowP = this.rowPlacements.slice();
     const savedColP = this.colPlacements.slice();
-    const lsBudget = Math.floor(this.workLeft * 0.55);
-    const workBefore = this.workLeft;
-    // Temporarily cap workLeft so local search cannot eat the reserve.
-    this.workLeft = lsBudget;
-    const lsOk = this.localSearch(seedText);
-    const lsSpent = lsBudget - this.workLeft;
-    this.workLeft = workBefore - lsSpent;
-    if (lsOk) return true;
+    // Exact search first (root probing closure + DFS), keeping a small
+    // reserve for local search as a fallback on very loose puzzles.
+    // Restore the propagated grid between phases and on failure.
+    const total = this.workLeft;
+    const lsReserve = Math.floor(total * 0.15);
+    this.workLeft = total - lsReserve;
+    if (this.search(0)) return true;
+    const searchSpent = total - lsReserve - this.workLeft;
+    this.workLeft = total - searchSpent;
     this.grid.set(propagated);
     this.rowPlacements.set(savedRowP);
     this.colPlacements.set(savedColP);
-    return this.search(0);
+    if (this.localSearch(seedText)) return true;
+    this.grid.set(propagated);
+    this.rowPlacements.set(savedRowP);
+    this.colPlacements.set(savedColP);
+    return false;
   }
 
   // Best-effort output grid: unknowns become empty cells.
@@ -910,8 +946,10 @@ function main(): void {
   } catch {
     return;
   }
-  // Split the work budget across instances in proportion to grid area, with
-  // unused budget rolling forward to later instances.
+  // Solve smaller grids first (they are cheaper), each with a budget cap
+  // scaled by area. A per-puzzle floor (enough for a root probing closure
+  // attempt) is reserved for every later puzzle so early ones cannot
+  // starve them; unused budget rolls forward.
   const puzzles: { id: string; puzzle: Puzzle; text: string }[] = [];
   for (const id of ids) {
     try {
@@ -921,17 +959,19 @@ function main(): void {
       // Unreadable instance: nothing sensible to emit without dimensions.
     }
   }
-  let totalArea = 0;
-  for (const p of puzzles) totalArea += p.puzzle.width * p.puzzle.height;
+  puzzles.sort((a, b) => a.puzzle.width * a.puzzle.height - b.puzzle.width * b.puzzle.height);
+  const floors = puzzles.map((p) => Math.max(20000, 28 * p.puzzle.width * p.puzzle.height));
   let budgetLeft = TOTAL_WORK_BUDGET;
-  let areaLeft = totalArea;
-  for (const { id, puzzle, text } of puzzles) {
+  for (let pi = 0; pi < puzzles.length; pi++) {
+    const { id, puzzle, text } = puzzles[pi];
     const area = puzzle.width * puzzle.height;
-    const share = areaLeft > 0 ? Math.floor((budgetLeft * area) / areaLeft) : budgetLeft;
-    const solver = new Solver(puzzle, Math.max(share, 2000));
+    let reserve = 0;
+    for (let pj = pi + 1; pj < puzzles.length; pj++) reserve += floors[pj];
+    const cap = Math.max(floors[pi], Math.min(budgetLeft - reserve, Math.max(25000, 60 * area)));
+    lineCache.clear();
+    const solver = new Solver(puzzle, Math.max(cap, 2000));
     solver.solve(text);
-    budgetLeft -= share - solver.workLeft;
-    areaLeft -= area;
+    budgetLeft -= Math.max(cap, 2000) - solver.workLeft;
     const outDir = join(OUTPUT_DIR, id);
     mkdirSync(outDir, { recursive: true, mode: 0o755 });
     writeFileSync(join(outDir, "solution.txt"), solver.toText(), { mode: 0o644 });
